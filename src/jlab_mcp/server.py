@@ -748,16 +748,24 @@ async def execute_code(
         List of text strings and Image objects.
     """
     session = _get_session(session_id)
+    # Notebook file I/O off the event loop: parsing/writing a large .ipynb
+    # (embedded PNGs) on the loop would starve the progress keepalives of
+    # concurrent executions.
     # Add cell to notebook first (visible during execution)
-    idx = session.notebook_manager.add_code_cell(
-        session.notebook_path, code, index=cell_index
+    idx = await asyncio.to_thread(
+        session.notebook_manager.add_code_cell,
+        session.notebook_path, code, index=cell_index,
     )
-    cell_id = session.notebook_manager.get_cell_id(session.notebook_path, idx)
+    cell_id = await asyncio.to_thread(
+        session.notebook_manager.get_cell_id, session.notebook_path, idx
+    )
     result = await _execute_with_cancellation(
         ctx, session.jupyter_client, session.kernel_id, code,
         timeout=timeout if timeout > 0 else None,
     )
-    return _save_outputs_and_format(session, cell_id, result)
+    return await asyncio.to_thread(
+        _save_outputs_and_format, session, cell_id, result
+    )
 
 
 @mcp.tool()
@@ -801,24 +809,33 @@ async def run_cell(
         List of text strings and Image objects.
     """
     session = _get_session(session_id)
-    cell_type = session.notebook_manager.get_cell_type(
-        session.notebook_path, cell_index
+    # One consistent notebook read (off the event loop) for type, source
+    # AND id: the id pins the cell across the long execution — a
+    # negative/positional index can point at a different cell by the time
+    # the execution finishes.
+    snapshot = await asyncio.to_thread(
+        session.notebook_manager.snapshot_cells, session.notebook_path
     )
-    if cell_type != "code":
-        return [f"Skipped {cell_type} cell (only code cells can be executed)."]
-    source = session.notebook_manager.get_cell_source(
-        session.notebook_path, cell_index
-    )
-    # Pin the cell by id before executing: a negative/positional index can
-    # point at a different cell by the time the execution finishes
-    cell_id = session.notebook_manager.get_cell_id(
-        session.notebook_path, cell_index
-    )
+    if cell_index < 0:
+        cell_index = len(snapshot) + cell_index
+    if not (0 <= cell_index < len(snapshot)):
+        raise IndexError(
+            f"Cell index {cell_index} out of range "
+            f"(notebook has {len(snapshot)} cells)"
+        )
+    cell = snapshot[cell_index]
+    if cell["cell_type"] != "code":
+        return [
+            f"Skipped {cell['cell_type']} cell "
+            "(only code cells can be executed)."
+        ]
     result = await _execute_with_cancellation(
-        ctx, session.jupyter_client, session.kernel_id, source,
+        ctx, session.jupyter_client, session.kernel_id, cell["source"],
         timeout=timeout if timeout > 0 else None,
     )
-    return _save_outputs_and_format(session, cell_id, result)
+    return await asyncio.to_thread(
+        _save_outputs_and_format, session, cell["id"], result
+    )
 
 
 @mcp.tool()
@@ -877,7 +894,9 @@ async def run_cells(
     # Snapshot the target cells (id + source) in ONE notebook read;
     # execution then pins each cell by id so concurrent edits can't shift
     # what gets executed or where outputs get written.
-    snapshot = nb_manager.snapshot_cells(session.notebook_path)
+    snapshot = await asyncio.to_thread(
+        nb_manager.snapshot_cells, session.notebook_path
+    )
     total_cells = len(snapshot)
     if total_cells == 0:
         return {"summary": "notebook has no cells", "cells": []}
@@ -910,7 +929,9 @@ async def run_cells(
             timeout=timeout if timeout > 0 else None,
             progress=pos + 1, total=len(todo),
         )
-        parts = _save_outputs_and_format(session, cell["id"], result)
+        parts = await asyncio.to_thread(
+            _save_outputs_and_format, session, cell["id"], result
+        )
         text_parts = [p for p in parts if isinstance(p, str)]
         errors = [
             o for o in result["outputs"] if o["type"] == "error"
@@ -1176,8 +1197,13 @@ async def ping() -> dict:
     client = JupyterLabClient(hostname, int(port), token)
     # Network I/O off the event loop: ping is typically called WHILE a long
     # execution is running, and blocking the loop here would starve the
-    # progress keepalives that execution depends on
-    healthy = await asyncio.to_thread(client.health_check)
+    # progress keepalives that execution depends on. The health check and
+    # the squeue walltime lookup are independent — run them concurrently
+    # so a slow slurmctld doesn't stack on top of the HTTP timeout.
+    healthy, walltime = await asyncio.gather(
+        asyncio.to_thread(client.health_check),
+        asyncio.to_thread(_slurm_walltime_info, info),
+    )
 
     with _sessions_lock:
         active_sessions = len(sessions)
@@ -1194,7 +1220,6 @@ async def ping() -> dict:
         "active_sessions": active_sessions,
     }
 
-    walltime = await asyncio.to_thread(_slurm_walltime_info, info)
     if walltime:
         result["walltime"] = walltime
 
