@@ -12,10 +12,12 @@ from jlab_mcp.slurm import (
     _advertised_host_expr,
     cancel_job,
     get_job_state,
+    get_job_walltime,
     is_job_alive,
     is_job_running,
     parse_connection_file,
     parse_sbatch_output,
+    parse_slurm_duration,
     parse_squeue_output,
     render_slurm_script,
 )
@@ -123,6 +125,38 @@ class TestCancelJob:
                    return_value=_completed(1, "", "Connection refused")):
             with pytest.raises(SlurmCommandError):
                 cancel_job("123")
+
+
+class TestParseSlurmDuration:
+    def test_full_forms(self):
+        assert parse_slurm_duration("1-00:00:00") == 86400
+        assert parse_slurm_duration("4:00:00") == 14400
+        assert parse_slurm_duration("2-12:30:15") == 2 * 86400 + 12 * 3600 + 30 * 60 + 15
+
+    def test_short_forms(self):
+        assert parse_slurm_duration("59:32") == 59 * 60 + 32  # MM:SS
+        assert parse_slurm_duration("30") == 30 * 60          # bare minutes
+        assert parse_slurm_duration("1-12") == 86400 + 12 * 3600  # D-H
+
+    def test_non_durations(self):
+        assert parse_slurm_duration("UNLIMITED") is None
+        assert parse_slurm_duration("INVALID") is None
+        assert parse_slurm_duration("NOT_SET") is None
+        assert parse_slurm_duration("") is None
+
+
+class TestGetJobWalltime:
+    def test_parses_remaining_and_limit(self):
+        with patch("subprocess.run", return_value=_completed(0, "23:45:12|1-00:00:00\n")):
+            assert get_job_walltime("123") == ("23:45:12", "1-00:00:00")
+
+    def test_none_when_job_gone(self):
+        with patch("subprocess.run", return_value=_completed(0, "")):
+            assert get_job_walltime("123") is None
+
+    def test_none_on_squeue_failure(self):
+        with patch("subprocess.run", return_value=_completed(1, "", "slurmctld down")):
+            assert get_job_walltime("123") is None
 
 
 class TestParseSqueueOutput:

@@ -354,3 +354,119 @@ class TestOutputConversionFidelity:
         assert out["output_type"] == "execute_result"
         assert out["data"]["text/plain"] == "2"
         nbformat.validate(nb)
+
+
+class TestExecutionCount:
+    def test_persisted_on_cell_and_execute_result(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(nb_path, "1 + 1")
+        cell_id = nb_manager.get_cell_id(nb_path, 0)
+        nb_manager.update_cell_outputs_by_id(
+            nb_path,
+            cell_id,
+            [{"type": "text", "content": "2", "result": True}],
+            execution_count=3,
+        )
+        nb = nb_manager.get_notebook(nb_path)
+        assert nb.cells[0].execution_count == 3
+        assert nb.cells[0].outputs[0]["execution_count"] == 3
+        nbformat.validate(nb)
+
+    def test_none_when_unknown(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(nb_path, "x = 1")
+        nb_manager.update_cell_outputs(
+            nb_path, 0, [{"type": "text", "content": "hi\n"}]
+        )
+        nb = nb_manager.get_notebook(nb_path)
+        assert nb.cells[0].execution_count is None
+
+    def test_edit_cell_resets_count(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(nb_path, "1 + 1")
+        nb_manager.update_cell_outputs(
+            nb_path, 0, [{"type": "text", "content": "2", "result": True}],
+            execution_count=5,
+        )
+        nb_manager.edit_cell(nb_path, 0, "2 + 2", outputs=[])
+        nb = nb_manager.get_notebook(nb_path)
+        assert nb.cells[0].execution_count is None
+
+
+class TestListCells:
+    def test_lists_all_cell_types_with_indices(self, nb_manager, nb_path):
+        nb_manager.add_markdown_cell(nb_path, "# Title\nintro")
+        nb_manager.add_code_cell(nb_path, "x = 1\ny = 2")
+        listing = nb_manager.list_cells(nb_path)
+        assert [c["cell_type"] for c in listing] == ["markdown", "code"]
+        assert listing[0] == {
+            "index": 0,
+            "cell_type": "markdown",
+            "first_line": "# Title",
+            "line_count": 2,
+        }
+        assert listing[1]["index"] == 1
+        assert listing[1]["first_line"] == "x = 1"
+        assert listing[1]["execution_count"] is None
+        assert listing[1]["output_count"] == 0
+
+    def test_flags_error_outputs(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(
+            nb_path,
+            "boom()",
+            outputs=[{
+                "type": "error", "ename": "NameError",
+                "evalue": "boom", "traceback": [],
+            }],
+        )
+        listing = nb_manager.list_cells(nb_path)
+        assert listing[0]["has_error"] is True
+
+    def test_truncates_long_first_line(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(nb_path, "x" * 300)
+        listing = nb_manager.list_cells(nb_path)
+        assert len(listing[0]["first_line"]) == 100
+        assert listing[0]["first_line"].endswith("…")
+
+
+class TestGetCellOutputs:
+    def test_roundtrips_saved_outputs(self, nb_manager, nb_path):
+        outputs = [
+            {"type": "text", "content": "hi\n", "name": "stdout"},
+            {"type": "text", "content": "42", "result": True},
+            {"type": "image", "content": "aW1n"},
+            {"type": "error", "ename": "ValueError", "evalue": "bad",
+             "traceback": ["tb"]},
+        ]
+        nb_manager.add_code_cell(nb_path, "code", outputs=outputs)
+        got = nb_manager.get_cell_outputs(nb_path, 0)
+        assert got[0] == {"type": "text", "content": "hi\n", "name": "stdout"}
+        assert got[1] == {"type": "text", "content": "42", "result": True}
+        assert got[2] == {"type": "image", "content": "aW1n"}
+        assert got[3]["ename"] == "ValueError"
+
+    def test_empty_for_never_run_cell(self, nb_manager, nb_path):
+        nb_manager.add_code_cell(nb_path, "x = 1")
+        assert nb_manager.get_cell_outputs(nb_path, 0) == []
+
+    def test_rejects_markdown_cell(self, nb_manager, nb_path):
+        nb_manager.add_markdown_cell(nb_path, "# md")
+        with pytest.raises(ValueError):
+            nb_manager.get_cell_outputs(nb_path, 0)
+
+
+class TestConcurrentWrites:
+    def test_parallel_insertions_do_not_lose_cells(self, nb_manager, nb_path):
+        """Concurrent read-modify-write mutations must be serialized by the
+        manager's lock — no insertion may be lost."""
+        import threading
+
+        def add_many(prefix):
+            for i in range(10):
+                nb_manager.add_code_cell(nb_path, f"{prefix}{i}")
+
+        threads = [
+            threading.Thread(target=add_many, args=(p,)) for p in "abc"
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert nb_manager.get_cell_count(nb_path) == 30

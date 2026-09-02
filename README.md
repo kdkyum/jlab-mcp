@@ -149,6 +149,7 @@ All settings are configurable via environment variables. No values are hardcoded
 | `JLAB_MCP_SLURM_MODULES` | *(empty)* | Space-separated modules to load (e.g. `cuda/12.6`) |
 | `JLAB_MCP_QUEUE_TIMEOUT` | `300` | Seconds `start` waits for the job to leave the queue. On timeout the job **stays queued** — rerun `jlab-mcp start` to resume waiting |
 | `JLAB_MCP_READY_TIMEOUT` | `120` | Seconds to wait for JupyterLab once the job is running. On timeout the job is cancelled |
+| `JLAB_MCP_WALLTIME_WARN_SECONDS` | `3600` | Remaining SLURM walltime below which `ping`/`start_server` include a save-your-work warning |
 | `JLAB_MCP_PORT_MIN` | `18000` | Port range lower bound |
 | `JLAB_MCP_PORT_MAX` | `19000` | Port range upper bound |
 | `JLAB_MCP_RUN_MODE` | *(auto)* | `local` or `slurm` (auto-detects based on `sbatch` availability) |
@@ -189,19 +190,28 @@ The MCP server uses the working directory to find `.venv` for the compute node. 
 |---|---|
 | `start_server` | Launch the JupyterLab server in the background (spawns `jlab-mcp start` detached). On first use the agent asks the user for a run mode (`slurm`/`local`) — and, for SLURM, the walltime and resources (`time_limit`, `partition`, `gres`, `cpus`, `mem_mb`), grounded in a live `sinfo` survey of the cluster's partitions (GPU types, walltime ceilings, CPUs/memory per node) returned alongside the question. Choices are saved per project and reused; explicit args update them. Bootstraps a bare project with `uv init`/`uv add jupyterlab` if needed |
 | `wait_for_server` | Monitor server startup (bootstrap, queue wait, health check) with MCP progress keepalives; returns when the server is ready, errored, or timed out. Auto-resumes a lapsed SLURM queue wait |
-| `start_new_notebook` | Start kernel on shared server, create empty notebook (never overwrites — duplicate names get `_2`, `_3`, …). Shuts down all previous kernels/sessions first |
+| `start_new_notebook` | Start kernel on shared server, create empty notebook (never overwrites — duplicate names get `_2`, `_3`, …). Optional `notebook_path` (directory or full `.ipynb` path, within the notebook dir) controls where it lives. Shuts down all previous kernels/sessions first |
 | `start_notebook` | Open an existing notebook, reusing its live kernel if one exists (state preserved); otherwise starts a fresh kernel. Returns cell contents |
-| `execute_code` | Insert new code cell and execute it (supports positional insertion) |
+| `list_cells` | List ALL cells (code **and** markdown) with index, type, first line, execution count, output/error flags — no more hand-tracking indices after insertions |
+| `execute_code` | Insert new code cell and execute it (supports positional insertion, optional per-call `timeout`) |
 | `edit_cell` | Edit code cell source only, no execution (clears stale outputs) |
-| `run_cell` | Run existing cell without modifying its source |
+| `run_cell` | Run existing cell without modifying its source (optional per-call `timeout`) |
+| `run_cells` | Run a range of cells in order (defaults = run all; markdown skipped). Stops on first error by default; kernel death/connection loss always stops it |
+| `get_cell_output` | Fetch a cell's saved outputs from the notebook after the fact (recover backgrounded/long runs); text tail-truncated via `max_chars`, images summarized unless `include_images=true` |
 | `add_markdown` | Add markdown cell to notebook (supports positional insertion) |
 | `edit_markdown` | Edit an existing markdown cell's content |
 | `delete_cell` | Delete a cell (code or markdown) by index |
 | `execute_scratch` | Run code on a utility kernel (no notebook save, no session state) |
 | `interrupt_kernel` | Interrupt running execution without shutting down the session |
 | `shutdown_session` | Stop kernel (SLURM job stays alive) |
-| `ping` | Lightweight health check — verify JupyterLab is reachable (no kernel needed) |
+| `ping` | Health check — reachability, kernels mapped to their sessions/notebooks, SLURM walltime remaining (warns below `JLAB_MCP_WALLTIME_WARN_SECONDS`, default 3600), and detects a walltime-killed job (`status: job_ended`) |
 | `check_resources` | Check CPU, memory, and GPU usage on the compute node (no session needed) |
+
+Notes:
+
+- Cells executed through the tools record real `execution_count` numbers (`In [n]`) in the saved notebook.
+- Notebook writes are serialized by a per-session lock — concurrent `add_markdown`/`edit_cell`/`run_cell` calls cannot lose each other's changes.
+- A connection drop is never written into the notebook as a fake cell output. If the request provably never reached the kernel (the classic first-call-after-an-idle-gap drop), it is retried automatically on a fresh connection; if that also fails, the error says explicitly that the cell did **not** execute.
 
 Resource: `jlab-mcp://server/status` — returns shared server info and active sessions.
 

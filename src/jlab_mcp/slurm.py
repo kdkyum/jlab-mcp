@@ -262,6 +262,81 @@ def is_job_running(job_id: str) -> bool:
         return True
 
 
+def parse_slurm_duration(value: str) -> int | None:
+    """Parse a SLURM duration ('D-HH:MM:SS', 'HH:MM:SS', 'MM:SS', 'MM')
+    into seconds. Returns None for non-durations ('UNLIMITED', 'INVALID',
+    'NOT_SET', '')."""
+    value = value.strip()
+    if not re.fullmatch(r"\d+-\d+(:\d+){0,2}|\d+(:\d+){0,2}", value):
+        return None
+    days = 0
+    if "-" in value:
+        day_part, value = value.split("-", 1)
+        days = int(day_part)
+        parts = [int(p) for p in value.split(":")]
+        # After a day count, fields are H / H:M / H:M:S
+        parts += [0] * (3 - len(parts))
+        hours, minutes, seconds = parts
+    else:
+        parts = [int(p) for p in value.split(":")]
+        if len(parts) == 3:
+            hours, minutes, seconds = parts
+        elif len(parts) == 2:
+            hours = 0
+            minutes, seconds = parts
+        else:
+            hours, minutes, seconds = 0, parts[0], 0  # bare minutes
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def get_job_walltime(job_id: str) -> tuple[str, str] | None:
+    """(time_remaining, time_limit) squeue strings for a job, or None if the
+    job is not in the queue or squeue failed. Best effort — never raises."""
+    try:
+        result = subprocess.run(
+            ["squeue", "-h", "-j", job_id, "-o", "%L|%l"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    line = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+    parts = line.split("|")
+    if len(parts) != 2:
+        return None
+    return parts[0].strip(), parts[1].strip()
+
+
+def walltime_info(job_id: str) -> dict | None:
+    """Remaining-walltime info dict for a job, or None if unavailable.
+
+    The one schema every caller (ping, start_server, wait_for_server)
+    exposes: {job_id, remaining, limit, remaining_seconds?, warning?}.
+    warning is set when remaining drops below WALLTIME_WARN_SECONDS.
+    Best effort — never raises.
+    """
+    walltime = get_job_walltime(job_id)
+    if walltime is None:
+        return None
+    remaining, limit = walltime
+    result = {"job_id": job_id, "remaining": remaining, "limit": limit}
+    remaining_s = parse_slurm_duration(remaining)
+    if remaining_s is not None:
+        result["remaining_seconds"] = remaining_s
+        if remaining_s < config.WALLTIME_WARN_SECONDS:
+            result["warning"] = (
+                f"SLURM job {job_id} has only {remaining} of walltime left. "
+                "When it expires, JupyterLab dies and ALL kernel state is "
+                "lost. Save important results to disk now; afterwards a new "
+                "server can be started with start_server (saved notebooks "
+                "survive, in-memory state does not)."
+            )
+    return result
+
+
 def is_job_alive(job_id: str) -> bool:
     """Check if job is in any active SLURM state (PENDING, RUNNING, etc.).
 

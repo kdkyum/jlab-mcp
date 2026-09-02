@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 
-from jlab_mcp import config
+from jlab_mcp import config, slurm
 from jlab_mcp.jupyter_client import JupyterLabClient
 
 logger = logging.getLogger("jlab-mcp.autostart")
@@ -67,8 +67,8 @@ if command -v uv >/dev/null 2>&1; then
         uv init --bare || echo "[jlab-mcp] uv init failed; continuing"
     fi
     if [ ! -x .venv/bin/jupyter-lab ]; then
-        echo "[jlab-mcp] project venv missing jupyterlab -- running: uv add jupyterlab ipykernel matplotlib numpy"
-        uv add jupyterlab ipykernel matplotlib numpy \\
+        echo "[jlab-mcp] project venv missing jupyterlab -- running: uv add jupyterlab ipykernel ipywidgets matplotlib numpy"
+        uv add jupyterlab ipykernel ipywidgets matplotlib numpy \\
             || echo "[jlab-mcp] uv add failed; continuing (may fall back to the tool environment)"
     fi
 else
@@ -353,6 +353,10 @@ def poll_until_ready(timeout: float = 600) -> dict:
                     }
                     if info.get("JOB_ID"):
                         result["job_id"] = info["JOB_ID"]
+                        if shutil.which("squeue"):
+                            walltime = slurm.walltime_info(info["JOB_ID"])
+                            if walltime:
+                                result["walltime"] = walltime
                     if info.get("PID"):
                         result["pid"] = info["PID"]
                     return result

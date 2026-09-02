@@ -71,6 +71,10 @@ QUEUE_TIMEOUT = _get_int("JLAB_MCP_QUEUE_TIMEOUT", 300)
 # the job is running, before cancelling the job and reporting an error.
 READY_TIMEOUT = _get_int("JLAB_MCP_READY_TIMEOUT", 120)
 
+# Remaining SLURM walltime below which ping/start_server results include a
+# warning that the server (and all kernel state) will die soon.
+WALLTIME_WARN_SECONDS = _get_int("JLAB_MCP_WALLTIME_WARN_SECONDS", 3600)
+
 # Modules to load in SLURM job (space-separated, e.g. "cuda/12.6 anaconda3")
 # Set to empty string to skip module loading
 SLURM_MODULES = _get_str("JLAB_MCP_SLURM_MODULES", "")

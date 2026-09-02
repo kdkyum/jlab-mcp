@@ -27,8 +27,11 @@ from jlab_mcp.server import (
     edit_cell,
     edit_markdown,
     execute_code,
+    get_cell_output,
+    list_cells,
     ping,
     run_cell,
+    run_cells,
     server_status,
     sessions,
     shutdown_session,
@@ -401,12 +404,133 @@ class TestShutdownSession:
         assert status["status"] == "ok"
 
 
+class TestStartNewNotebookPath:
+    def test_custom_relative_path(self):
+        s = start_new_notebook(
+            experiment_name="ignored", notebook_path="subdir/custom_name.ipynb"
+        )
+        try:
+            p = Path(s["notebook_path"])
+            assert p.exists()
+            assert p.parent == config.NOTEBOOK_DIR / "subdir"
+            assert p.stem.startswith("custom_name")
+        finally:
+            shutdown_session(session_id=s["session_id"])
+
+    def test_traversal_rejected(self):
+        with pytest.raises(ValueError, match="must be within"):
+            start_new_notebook(
+                experiment_name="x", notebook_path="/etc/evil.ipynb"
+            )
+
+
+class TestListCells:
+    def test_lists_markdown_and_code(self, session):
+        sid = session["session_id"]
+        add_markdown(session_id=sid, markdown="# Title")
+        execute(sid, "x = 1")
+        result = list_cells(session_id=sid)
+        cells = result["cells"]
+        assert [c["cell_type"] for c in cells] == ["markdown", "code"]
+        assert cells[0]["first_line"] == "# Title"
+        assert cells[1]["first_line"] == "x = 1"
+        assert cells[1]["execution_count"] == 1  # fresh kernel: In[1]
+
+
+class TestExecutionCount:
+    def test_recorded_in_notebook(self, session):
+        sid = session["session_id"]
+        execute(sid, "a = 1")
+        execute(sid, "a + 1")
+        from jlab_mcp.notebook import NotebookManager
+
+        nb = NotebookManager().get_notebook(session["notebook_path"])
+        assert nb.cells[0].execution_count == 1
+        assert nb.cells[1].execution_count == 2
+        assert nb.cells[1].outputs[0]["execution_count"] == 2
+
+
+class TestRunCells:
+    def test_run_all_from_scratch(self, session):
+        sid = session["session_id"]
+        add_markdown(session_id=sid, markdown="# Experiment")
+        execute(sid, "acc = 1")
+        execute(sid, "acc += 10")
+        execute(sid, "print(f'acc={acc}')")
+        # Restart-equivalent: run everything again on the same kernel
+        result = run(run_cells(session_id=sid, ctx=CTX))
+        assert "3 cell(s) ran ok" in result["summary"]
+        statuses = [c["status"] for c in result["cells"]]
+        assert statuses == ["ok", "ok", "ok"]
+        assert "acc=11" in str(result)
+
+    def test_stops_on_error(self, session):
+        sid = session["session_id"]
+        execute(sid, "ok = 1")
+        edit_cell(session_id=sid, cell_index=0, code="boom()")
+        execute(sid, "never = 1", cell_index=-1)
+        result = run(run_cells(session_id=sid, ctx=CTX))
+        assert result["cells"][0]["status"] == "error"
+        assert len(result["cells"]) == 1  # stopped before the second cell
+        assert "stopped at cell 0" in result["summary"]
+
+    def test_range_and_continue_on_error(self, session):
+        sid = session["session_id"]
+        execute(sid, "boom()")
+        execute(sid, "fine = 'ran anyway'")
+        result = run(run_cells(
+            session_id=sid, start_index=0, end_index=1,
+            stop_on_error=False, ctx=CTX,
+        ))
+        assert [c["status"] for c in result["cells"]] == ["error", "ok"]
+
+
+class TestGetCellOutput:
+    def test_fetches_saved_text(self, session):
+        sid = session["session_id"]
+        execute(sid, "print('needle-42')")
+        result = get_cell_output(session_id=sid, cell_index=0)
+        assert "needle-42" in text_of(result)
+
+    def test_images_summarized_unless_requested(self, session):
+        sid = session["session_id"]
+        execute(sid, "%matplotlib inline")
+        execute(sid, (
+            "import matplotlib.pyplot as plt\n"
+            "plt.plot([1, 2]); plt.show()"
+        ))
+        summary = get_cell_output(session_id=sid, cell_index=1)
+        assert any("image output" in str(p) for p in summary)
+        full = get_cell_output(
+            session_id=sid, cell_index=1, include_images=True
+        )
+        from mcp.server.mcpserver import Image as McpImage
+
+        assert any(isinstance(p, McpImage) for p in full)
+
+    def test_no_outputs(self, session):
+        sid = session["session_id"]
+        add_markdown(session_id=sid, markdown="md")
+        execute(sid, "quiet = 1")
+        result = get_cell_output(session_id=sid, cell_index=1)
+        assert "no saved output" in text_of(result)
+
+
 class TestPingAndStatus:
     def test_ping(self, session):
         result = run(ping())
         assert result["status"] == "ok"
         assert result["healthy"] is True
         assert result["active_sessions"] >= 1
+
+    def test_ping_maps_kernels_to_notebooks(self, session):
+        result = run(ping())
+        mapped = [
+            k for k in result.get("kernels", [])
+            if k.get("session_id") == session["session_id"]
+        ]
+        assert len(mapped) == 1
+        assert mapped[0]["notebook_path"] == session["notebook_path"]
 
     def test_status_resource(self, session):
         status = run(server_status())

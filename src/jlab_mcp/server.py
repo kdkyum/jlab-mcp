@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
-from jlab_mcp import autostart, config
+from jlab_mcp import autostart, config, slurm
 from jlab_mcp.image_utils import resize_image_if_needed
 from jlab_mcp.jupyter_client import JupyterLabClient
 from jlab_mcp.notebook import NotebookManager
@@ -172,6 +173,36 @@ def _validate_notebook_path(notebook_path: str) -> Path:
     return nb_path
 
 
+def _resolve_new_notebook_target(
+    experiment_name: str, notebook_path: str
+) -> tuple[str, Path]:
+    """Resolve where start_new_notebook should create its file.
+
+    notebook_path may be empty (default NOTEBOOK_DIR), a directory, or a
+    full .ipynb path (its stem then overrides experiment_name). The target
+    must stay within NOTEBOOK_DIR (same traversal rule as opening).
+
+    Returns (name, directory) for NotebookManager.create_notebook.
+    """
+    if not notebook_path:
+        return experiment_name, config.NOTEBOOK_DIR
+    target = Path(notebook_path)
+    if not target.is_absolute():
+        target = config.NOTEBOOK_DIR / target
+    target = target.resolve()
+    if target.suffix == ".ipynb":
+        name, directory = target.stem, target.parent
+    else:
+        name, directory = experiment_name, target
+    notebook_dir = config.NOTEBOOK_DIR.resolve()
+    if not directory.is_relative_to(notebook_dir):
+        raise ValueError(
+            f"Notebook path must be within {notebook_dir}, "
+            f"got: {notebook_path}"
+        )
+    return name, directory
+
+
 def _format_outputs(outputs: list[dict]) -> list:
     """Format kernel outputs into a list of content blocks.
 
@@ -302,17 +333,19 @@ async def _execute_with_cancellation(
     kernel_id: str,
     code: str,
     *,
+    timeout: int | None = None,
     progress: int = 0,
     total: int = 0,
-) -> list[dict]:
+) -> dict:
     """Execute code on a kernel, handling cancellation cleanly.
 
+    Returns the client's {"outputs": [...], "execution_count": ...} dict.
     Wraps _run_with_progress and, on CancelledError, interrupts the
     kernel and closes the WebSocket so the background thread unblocks.
     """
     try:
         return await _run_with_progress(
-            ctx, client.execute_code, kernel_id, code,
+            ctx, client.execute, kernel_id, code, timeout,
             progress=progress, total=total,
         )
     except asyncio.CancelledError:
@@ -320,8 +353,19 @@ async def _execute_with_cancellation(
         raise
 
 
+def _slurm_walltime_info(info: dict) -> dict | None:
+    """slurm.walltime_info for the job in a status-file dict, or None when
+    not applicable (local mode, no job, squeue unavailable)."""
+    job_id = info.get("JOB_ID", "")
+    if not job_id or info.get("MODE", "slurm") != "slurm":
+        return None
+    if not shutil.which("squeue"):
+        return None
+    return slurm.walltime_info(job_id)
+
+
 def _save_outputs_and_format(
-    session: Session, cell_id: str, outputs: list[dict]
+    session: Session, cell_id: str, result: dict
 ) -> list:
     """Persist execution outputs to the notebook (by cell id), then format.
 
@@ -329,20 +373,46 @@ def _save_outputs_and_format(
     positional index can shift while code runs (concurrent cell edits).
     A failed save must not discard the outputs of an execution that
     already happened, so save errors become a warning in the response.
+
+    Outputs marked "transient" (ConnectionLost etc.) describe the tool's
+    connection, not the computation — they are returned to the caller but
+    never written into the saved .ipynb as fake execution errors. If
+    nothing non-transient remains (e.g. the request was never delivered),
+    the cell is left untouched so its previous outputs survive. If real
+    outputs WERE collected before a drop, they are saved with an explicit
+    incompleteness marker — a truncated run must not read as a completed
+    one in the saved notebook.
     """
+    outputs = result["outputs"]
+    execution_count = result.get("execution_count")
+    persistable = [o for o in outputs if not o.get("transient")]
+    skipped_save = len(persistable) < len(outputs) and not persistable
+    if persistable and len(persistable) < len(outputs):
+        persistable = persistable + [{
+            "type": "text",
+            "name": "stderr",
+            "content": (
+                "[jlab-mcp] Output incomplete: the tool's connection to the "
+                "kernel dropped during execution. Re-run the cell for "
+                "complete output.\n"
+            ),
+        }]
+
     warning = None
-    try:
-        session.notebook_manager.update_cell_outputs_by_id(
-            session.notebook_path, cell_id, outputs
-        )
-    except Exception as e:
-        warning = (
-            "Warning: the code executed, but saving its outputs to the "
-            f"notebook failed: {e}"
-        )
-        logger.warning(
-            "Failed to save outputs to %s: %s", session.notebook_path, e
-        )
+    if not skipped_save:
+        try:
+            session.notebook_manager.update_cell_outputs_by_id(
+                session.notebook_path, cell_id, persistable,
+                execution_count=execution_count,
+            )
+        except Exception as e:
+            warning = (
+                "Warning: the code executed, but saving its outputs to the "
+                f"notebook failed: {e}"
+            )
+            logger.warning(
+                "Failed to save outputs to %s: %s", session.notebook_path, e
+            )
     parts = _format_outputs(outputs)
     if warning:
         parts.append(warning)
@@ -405,12 +475,16 @@ def start_server(
         if hostname and port and token:
             client = JupyterLabClient(hostname, int(port), token)
             if client.health_check():
-                return {
+                result = {
                     "status": "already_running",
                     "mode": info.get("MODE", "slurm"),
                     "hostname": hostname,
                     "url": f"http://{hostname}:{port}",
                 }
+                walltime = _slurm_walltime_info(info)
+                if walltime:
+                    result["walltime"] = walltime
+                return result
         # ready-but-unreachable: fall through, `jlab-mcp start` recovers it
 
     # Explicit args override and update the project's saved SLURM options
@@ -525,7 +599,7 @@ async def wait_for_server(timeout: int = 600, *, ctx: Context) -> dict:
 
 
 @mcp.tool()
-def start_new_notebook(experiment_name: str) -> dict:
+def start_new_notebook(experiment_name: str, notebook_path: str = "") -> dict:
     """Start a new session: start kernel, create notebook.
 
     Uses the shared JupyterLab server (if none is running, call
@@ -533,10 +607,17 @@ def start_new_notebook(experiment_name: str) -> dict:
 
     Args:
         experiment_name: Name for the experiment/notebook.
+        notebook_path: Optional location for the new notebook — a directory
+            or a full .ipynb path (relative paths are under the notebook
+            dir; must stay within it). Empty = default notebook dir. Never
+            overwrites: name collisions get _2, _3, ... suffixes.
 
     Returns:
         Dict with session_id, notebook_path, job_id, hostname.
     """
+    name, directory = _resolve_new_notebook_target(
+        experiment_name, notebook_path
+    )
     server = _get_or_start_server()
 
     # Shut down all existing kernels before starting a new one
@@ -558,7 +639,7 @@ def start_new_notebook(experiment_name: str) -> dict:
 
     try:
         nb_manager = NotebookManager()
-        nb_path = nb_manager.create_notebook(experiment_name, config.NOTEBOOK_DIR)
+        nb_path = nb_manager.create_notebook(name, directory)
     except Exception:
         server.client.shutdown_kernel(kernel_id)
         raise
@@ -647,7 +728,12 @@ def start_notebook(notebook_path: str) -> dict:
 
 @mcp.tool(structured_output=False)
 async def execute_code(
-    session_id: str, code: str, cell_index: int = -1, *, ctx: Context
+    session_id: str,
+    code: str,
+    cell_index: int = -1,
+    timeout: int = 0,
+    *,
+    ctx: Context,
 ) -> list:
     """Insert a new code cell and execute it.
 
@@ -655,6 +741,8 @@ async def execute_code(
         session_id: Session identifier.
         code: Python code to execute.
         cell_index: Position to insert the cell. -1 = append (default).
+        timeout: Max execution seconds; 0 = no limit (default). On timeout
+            the code keeps running on the kernel (use interrupt_kernel).
 
     Returns:
         List of text strings and Image objects.
@@ -665,10 +753,11 @@ async def execute_code(
         session.notebook_path, code, index=cell_index
     )
     cell_id = session.notebook_manager.get_cell_id(session.notebook_path, idx)
-    outputs = await _execute_with_cancellation(
-        ctx, session.jupyter_client, session.kernel_id, code
+    result = await _execute_with_cancellation(
+        ctx, session.jupyter_client, session.kernel_id, code,
+        timeout=timeout if timeout > 0 else None,
     )
-    return _save_outputs_and_format(session, cell_id, outputs)
+    return _save_outputs_and_format(session, cell_id, result)
 
 
 @mcp.tool()
@@ -694,7 +783,9 @@ def edit_cell(session_id: str, cell_index: int, code: str) -> str:
 
 
 @mcp.tool(structured_output=False)
-async def run_cell(session_id: str, cell_index: int, ctx: Context) -> list:
+async def run_cell(
+    session_id: str, cell_index: int, timeout: int = 0, *, ctx: Context
+) -> list:
     """Run an existing cell without modifying its source.
 
     Reads the cell source, executes it on the kernel, and updates
@@ -703,6 +794,8 @@ async def run_cell(session_id: str, cell_index: int, ctx: Context) -> list:
     Args:
         session_id: Session identifier.
         cell_index: Cell index (supports negative indexing).
+        timeout: Max execution seconds; 0 = no limit (default). On timeout
+            the code keeps running on the kernel (use interrupt_kernel).
 
     Returns:
         List of text strings and Image objects.
@@ -721,10 +814,220 @@ async def run_cell(session_id: str, cell_index: int, ctx: Context) -> list:
     cell_id = session.notebook_manager.get_cell_id(
         session.notebook_path, cell_index
     )
-    outputs = await _execute_with_cancellation(
-        ctx, session.jupyter_client, session.kernel_id, source
+    result = await _execute_with_cancellation(
+        ctx, session.jupyter_client, session.kernel_id, source,
+        timeout=timeout if timeout > 0 else None,
     )
-    return _save_outputs_and_format(session, cell_id, outputs)
+    return _save_outputs_and_format(session, cell_id, result)
+
+
+@mcp.tool()
+def list_cells(session_id: str) -> dict:
+    """List ALL cells (code and markdown) with their current indices.
+
+    Use this instead of hand-tracking indices after insertions/deletions.
+    Each entry has index, cell_type, first_line (truncated), line_count;
+    code cells also carry execution_count, output_count and has_error.
+
+    Args:
+        session_id: Session identifier.
+
+    Returns:
+        Dict with notebook_path and cells (the listing).
+    """
+    session = _get_session(session_id)
+    return {
+        "notebook_path": str(session.notebook_path),
+        "cells": session.notebook_manager.list_cells(session.notebook_path),
+    }
+
+
+@mcp.tool()
+async def run_cells(
+    session_id: str,
+    start_index: int = 0,
+    end_index: int = -1,
+    stop_on_error: bool = True,
+    timeout: int = 0,
+    *,
+    ctx: Context,
+) -> dict:
+    """Run a range of cells in order (markdown cells are skipped).
+
+    Executes every code cell from start_index through end_index
+    (inclusive; -1 = last cell), saving outputs and execution counts to
+    the notebook as it goes. Defaults run the whole notebook ("run all").
+
+    Args:
+        session_id: Session identifier.
+        start_index: First cell index of the range (default 0).
+        end_index: Last cell index, inclusive; -1 = last cell (default).
+        stop_on_error: Stop at the first cell whose execution errors
+            (default True). Kernel death/connection loss always stops.
+        timeout: Per-cell max execution seconds; 0 = no limit (default).
+
+    Returns:
+        Dict with per-cell results (index, status, output_preview) and a
+        summary. Images are saved to the notebook — fetch them with
+        get_cell_output if needed.
+    """
+    session = _get_session(session_id)
+    nb_manager = session.notebook_manager
+
+    # Snapshot the target cells (id + source) in ONE notebook read;
+    # execution then pins each cell by id so concurrent edits can't shift
+    # what gets executed or where outputs get written.
+    snapshot = nb_manager.snapshot_cells(session.notebook_path)
+    total_cells = len(snapshot)
+    if total_cells == 0:
+        return {"summary": "notebook has no cells", "cells": []}
+    if start_index < 0:
+        start_index = total_cells + start_index
+    if end_index < 0:
+        end_index = total_cells + end_index
+    if not (0 <= start_index < total_cells) or not (0 <= end_index < total_cells):
+        raise IndexError(
+            f"Cell range {start_index}..{end_index} out of bounds "
+            f"(notebook has {total_cells} cells)"
+        )
+    if start_index > end_index:
+        raise IndexError(
+            f"start_index {start_index} is after end_index {end_index}"
+        )
+
+    todo = [
+        {"index": c["index"], "id": c["id"], "source": c["source"]}
+        for c in snapshot[start_index : end_index + 1]
+        if c["cell_type"] == "code"
+    ]
+
+    results = []
+    ran = failed = 0
+    stopped_early = None
+    for pos, cell in enumerate(todo):
+        result = await _execute_with_cancellation(
+            ctx, session.jupyter_client, session.kernel_id, cell["source"],
+            timeout=timeout if timeout > 0 else None,
+            progress=pos + 1, total=len(todo),
+        )
+        parts = _save_outputs_and_format(session, cell["id"], result)
+        text_parts = [p for p in parts if isinstance(p, str)]
+        errors = [
+            o for o in result["outputs"] if o["type"] == "error"
+        ]
+        entry = {
+            "index": cell["index"],
+            "status": "error" if errors else "ok",
+            "execution_count": result.get("execution_count"),
+        }
+        preview = "\n".join(text_parts).strip()
+        if len(preview) > 500:
+            preview = preview[:250] + "\n…\n" + preview[-250:]
+        if preview and preview != "(no output)":
+            entry["output_preview"] = preview
+        results.append(entry)
+
+        if errors:
+            failed += 1
+            # ExecutionTimeout is fatal too: the kernel is STILL running the
+            # timed-out cell, so sending the next one would pile requests
+            # onto a busy kernel.
+            fatal = any(
+                e.get("ename") in (
+                    "KernelDied", "KernelGone", "ConnectionLost",
+                    "ExecutionTimeout",
+                )
+                for e in errors
+            )
+            if fatal or stop_on_error:
+                stopped_early = cell["index"]
+                break
+        else:
+            ran += 1
+
+    summary = f"{ran} cell(s) ran ok, {failed} errored"
+    if stopped_early is not None:
+        remaining = len(todo) - len(results)
+        summary += (
+            f"; stopped at cell {stopped_early}"
+            + (f" ({remaining} cell(s) not run)" if remaining else "")
+        )
+    return {"summary": summary, "cells": results}
+
+
+@mcp.tool(structured_output=False)
+def get_cell_output(
+    session_id: str,
+    cell_index: int,
+    include_images: bool = False,
+    max_chars: int = 10000,
+) -> list:
+    """Fetch a cell's saved outputs from the notebook after the fact.
+
+    Use this to recover results when a long run finished in the background
+    or a connection dropped mid-execution — no re-execution, it just reads
+    what the notebook file has for that cell.
+
+    Args:
+        session_id: Session identifier.
+        cell_index: Cell index (supports negative indexing).
+        include_images: Return image outputs too (default False: images
+            are summarized as a count, useful for large sweeps).
+        max_chars: Truncate combined text output to its LAST max_chars
+            characters (default 10000; the tail — final metrics, the error
+            traceback — usually matters most). 0 = no truncation.
+
+    Returns:
+        List of text strings and Image objects.
+    """
+    session = _get_session(session_id)
+    outputs = session.notebook_manager.get_cell_outputs(
+        session.notebook_path, cell_index
+    )
+    if not outputs:
+        return ["(cell has no saved outputs)"]
+
+    images = [o for o in outputs if o["type"] == "image"]
+    text_blocks = [
+        p for p in _format_outputs([o for o in outputs if o["type"] != "image"])
+        if isinstance(p, str) and p != "(no output)"
+    ]
+
+    # Tail-priority truncation: keep the LAST max_chars of text, dropping
+    # from the front — the end of the output (final results, tracebacks)
+    # is what post-hoc recovery is usually after.
+    if max_chars > 0:
+        kept: list[str] = []
+        budget = max_chars
+        for block in reversed(text_blocks):
+            if budget <= 0:
+                break
+            if len(block) > budget:
+                block = f"[…truncated to last {budget} chars]\n" + block[-budget:]
+                budget = 0
+            else:
+                budget -= len(block)
+            kept.append(block)
+        dropped = len(text_blocks) - len(kept)
+        kept.reverse()
+        if dropped:
+            kept.insert(0, f"[…{dropped} earlier output block(s) omitted]")
+        text_blocks = kept
+
+    parts: list = list(text_blocks)
+    if images:
+        if include_images:
+            for out in images:
+                image_bytes = base64.b64decode(out["content"])
+                parts.append(
+                    Image(data=resize_image_if_needed(image_bytes), format="png")
+                )
+        else:
+            parts.append(
+                f"({len(images)} image output(s) not shown — "
+                "pass include_images=true to fetch them)"
+            )
+    return parts or ["(no text output)"]
 
 
 @mcp.tool()
@@ -838,10 +1141,13 @@ async def ping() -> dict:
     """Check if JupyterLab is reachable and responding.
 
     Lightweight health check — no kernel needed. Use this to verify
-    the connection before starting a session.
+    the connection before starting a session. In SLURM mode the result
+    includes the job's remaining walltime (and a warning when it is
+    almost exhausted — save results before the job dies).
 
     Returns:
-        Dict with status, hostname, url, active sessions count.
+        Dict with status, hostname, url, walltime, kernels (mapped to
+        their notebooks), active sessions count.
     """
     info = _read_status_file()
     state = info.get("STATE")
@@ -875,6 +1181,10 @@ async def ping() -> dict:
 
     with _sessions_lock:
         active_sessions = len(sessions)
+        kernel_to_session = {
+            s.kernel_id: (sid, str(s.notebook_path))
+            for sid, s in sessions.items()
+        }
 
     result = {
         "status": "ok" if healthy else "unreachable",
@@ -884,18 +1194,47 @@ async def ping() -> dict:
         "active_sessions": active_sessions,
     }
 
+    walltime = await asyncio.to_thread(_slurm_walltime_info, info)
+    if walltime:
+        result["walltime"] = walltime
+
+    if not healthy and info.get("MODE", "slurm") == "slurm" and info.get("JOB_ID"):
+        # "Unreachable" alone is useless after a walltime kill — say whether
+        # the job itself is gone so the agent knows kernel state is lost.
+        try:
+            job_state = await asyncio.to_thread(
+                slurm.get_job_state, info["JOB_ID"]
+            )
+        except Exception:
+            job_state = None  # squeue unavailable — genuinely unknown
+        if job_state == "":
+            result["status"] = "job_ended"
+            result["message"] = (
+                f"SLURM job {info['JOB_ID']} is no longer in the queue — it "
+                "likely hit its walltime limit. JupyterLab and all kernel "
+                "state are gone (saved notebooks survive). Call start_server "
+                "to launch a new server."
+            )
+        elif job_state:
+            result["job_state"] = job_state
+
     if healthy:
         try:
             kernels = await asyncio.to_thread(client.list_kernels)
-            result["kernels"] = [
-                {
+            kernel_infos = []
+            for k in kernels:
+                entry = {
                     "id": k["id"],
                     "name": k.get("name", ""),
                     "state": k.get("execution_state", "unknown"),
                     "last_activity": k.get("last_activity", ""),
                 }
-                for k in kernels
-            ]
+                mapped = kernel_to_session.get(k["id"])
+                if mapped:
+                    entry["session_id"] = mapped[0]
+                    entry["notebook_path"] = mapped[1]
+                kernel_infos.append(entry)
+            result["kernels"] = kernel_infos
         except Exception:
             result["kernels"] = []
 
@@ -1017,10 +1356,10 @@ async def execute_scratch(code: str, ctx: Context) -> list:
     kernel_id = await asyncio.to_thread(server.client.start_kernel)
     await asyncio.sleep(2)
     try:
-        outputs = await _execute_with_cancellation(
+        result = await _execute_with_cancellation(
             ctx, server.client, kernel_id, code
         )
-        return _format_outputs(outputs)
+        return _format_outputs(result["outputs"])
     finally:
         # Runs in a daemon thread: must not block the loop, and must work
         # even when this coroutine is being cancelled (awaiting in a
