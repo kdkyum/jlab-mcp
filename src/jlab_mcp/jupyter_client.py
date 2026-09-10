@@ -8,7 +8,6 @@ import uuid
 import requests
 import websocket
 
-
 logger = logging.getLogger("jlab-mcp")
 
 # WebSocket recv wakes up every RECV_POLL_INTERVAL seconds so the
@@ -84,31 +83,19 @@ def _execution_cancelled_error() -> dict:
 
 
 def _connection_lost_error(still_running: bool = True) -> dict:
-    """Recoverable: the WebSocket dropped but the kernel is still alive.
-
-    A broken socket is NOT a dead kernel — it is usually a transient network
-    blip or a large output frame (e.g. a matplotlib image) the socket failed
-    to deliver. We say so explicitly instead of claiming the (false) "kernel
-    died / all state lost", so the caller re-runs rather than discarding a
-    perfectly good session.
-
-    Marked "transient": it describes the tool's connection, not the
-    computation, so it must never be persisted as a cell output in the
-    saved notebook.
-    """
+    """Connection failure leaves execution uncertain. It is not a Python error."""
     tail = (
-        "The cell may still be running — re-check or re-run."
+        "Execution state is uncertain. The cell may still be running."
         if still_running else
-        "The cell already finished; some streamed output above may be missing "
-        "— re-run if you need it."
+        "The kernel is idle, but this request may have finished or never arrived. "
+        "Execution state and output completeness are uncertain."
     )
     return {
         "type": "error",
         "ename": "ConnectionLost",
         "evalue": (
-            "The WebSocket to JupyterLab dropped mid-execution, but the kernel "
-            "is still alive and its in-memory state is preserved. " + tail +
-            " Do NOT start a new session."
+            "The output connection to JupyterLab was lost. " + tail +
+            " Do not automatically re-run this request."
         ),
         "traceback": [],
         "transient": True,
@@ -116,36 +103,22 @@ def _connection_lost_error(still_running: bool = True) -> dict:
 
 
 def _request_not_delivered_error() -> dict:
-    """The execute_request never reached the kernel — the cell did NOT run.
-
-    Distinct from _connection_lost_error: here we verified (no reply to the
-    request, kernel idle via REST) that the code was never executed, so the
-    caller can simply re-run without fearing double execution.
-    """
+    """No execute_request was sent because opening the channels failed."""
     return {
-        "type": "error",
-        "ename": "ConnectionLost",
-        "evalue": (
-            "The connection to JupyterLab dropped before the kernel "
-            "acknowledged the code — this cell did NOT execute (verified: "
-            "the kernel is idle with no reply to the request). The kernel "
-            "is alive and its in-memory state is preserved. Re-run the "
-            "cell. Do NOT start a new session."
-        ),
-        "traceback": [],
-        "transient": True,
-        "not_executed": True,
+        "type": "error", "ename": "ConnectionLost",
+        "evalue": "Could not open kernel channels. No execute_request was sent.",
+        "traceback": [], "transient": True, "not_executed": True,
     }
 
 
 def _execution_timeout_error(timeout: int) -> dict:
     return {
         "type": "error",
+        "transient": True,
         "ename": "ExecutionTimeout",
         "evalue": (
-            f"Execution timed out after {timeout} seconds. "
-            "The kernel is still running — use interrupt_kernel "
-            "to cancel, or increase the timeout."
+            f"Monitoring timed out after {timeout} seconds; the kernel was not interrupted. "
+            "Use cancel_run for a tracked run, or interrupt_kernel otherwise."
         ),
         "traceback": [],
     }
@@ -178,6 +151,7 @@ class JupyterLabClient:
         # Kernels whose in-flight execution was cancelled via cancel_execution;
         # the executing thread must not reconnect-and-resend after the close.
         self._cancelled: set[str] = set()
+        self._session_id = str(uuid.uuid4())
 
     def health_check(self) -> bool:
         """Check if JupyterLab is responding."""
@@ -205,11 +179,13 @@ class JupyterLabClient:
     def shutdown_kernel(self, kernel_id: str) -> None:
         """Shutdown a kernel and close its cached WebSocket."""
         self._close_ws(kernel_id)
-        requests.delete(
+        resp = requests.delete(
             f"{self.base_url}/api/kernels/{kernel_id}",
             headers=self._headers,
             timeout=10,
         )
+        if resp.status_code != 404:
+            resp.raise_for_status()
 
     def interrupt_kernel(self, kernel_id: str) -> None:
         """Interrupt a running kernel."""
@@ -236,7 +212,7 @@ class JupyterLabClient:
 
         Lets a dropped socket (kernel alive) be told apart from a dead kernel
         without trusting the socket. Conservative: any transient REST error
-        returns 'busy' (assume alive), so a live kernel is never declared dead
+        returns 'unknown', so a live kernel is never declared dead
         on a network blip — only a definitive 404 reports it gone.
         """
         try:
@@ -250,7 +226,7 @@ class JupyterLabClient:
             resp.raise_for_status()
             return resp.json().get("execution_state", "busy")
         except (requests.ConnectionError, requests.Timeout, requests.HTTPError):
-            return "busy"
+            return "unknown"
 
     def _touch_ws(self, kernel_id: str) -> None:
         """Record that the kernel's cached socket just carried traffic."""
@@ -271,7 +247,7 @@ class JupyterLabClient:
                     "msg_id": msg_id,
                     "msg_type": "kernel_info_request",
                     "username": "",
-                    "session": str(uuid.uuid4()),
+                    "session": self._session_id,
                     "version": "5.3",
                 },
                 "parent_header": {},
@@ -310,7 +286,7 @@ class JupyterLabClient:
             except Exception:
                 pass
 
-    def _get_ws(self, kernel_id: str) -> websocket.WebSocket:
+    def _get_ws(self, kernel_id: str, probe: bool = True) -> websocket.WebSocket:
         """Get or create a cached WebSocket connection for a kernel.
 
         A cached socket that has been idle longer than _PROBE_IDLE_AFTER is
@@ -352,13 +328,13 @@ class JupyterLabClient:
         ws_url = (
             f"ws://{self.host}:{self.port}"
             f"/api/kernels/{kernel_id}/channels"
-            f"?token={self.token}"
+            f"?token={self.token}&session_id={self._session_id}"
         )
         ws = websocket.create_connection(ws_url, timeout=RECV_POLL_INTERVAL)
         # The server accepts the WS upgrade before the kernel's ZMQ channels
         # are necessarily wired up; anything sent in that window is silently
         # dropped. Handshake before handing the socket out.
-        if not self._wait_channel_ready(ws):
+        if probe and not self._wait_channel_ready(ws):
             try:
                 ws.close()
             except Exception:
@@ -394,8 +370,7 @@ class JupyterLabClient:
             except Exception:
                 pass
 
-    @staticmethod
-    def _wait_channel_ready(ws: websocket.WebSocket, attempts: int = 3) -> bool:
+    def _wait_channel_ready(self, ws: websocket.WebSocket, attempts: int = 3) -> bool:
         """Confirm the kernel actually answers on a fresh channels WebSocket.
 
         Sends kernel_info_request and waits for any reply parented to it.
@@ -410,7 +385,7 @@ class JupyterLabClient:
                     "msg_id": msg_id,
                     "msg_type": "kernel_info_request",
                     "username": "",
-                    "session": str(uuid.uuid4()),
+                    "session": self._session_id,
                     "version": "5.3",
                 },
                 "parent_header": {},
@@ -457,87 +432,47 @@ class JupyterLabClient:
         self._close_ws(kernel_id)
 
     def execute(
-        self, kernel_id: str, code: str, timeout: int | None = None
+        self, kernel_id: str, code: str, timeout: int | None = None,
+        *, on_event=None, cancel_event=None,
     ) -> dict:
-        """Execute code via kernel WebSocket.
+        """Execute once, with optional durable message capture and cancellation.
 
-        Returns {"outputs": [...], "execution_count": int | None}.
-
-        Reuses a cached WebSocket per kernel (probing it first if it has
-        been idle — see _get_ws). If the request is verifiably lost before
-        the kernel saw it (socket dropped, no reply, kernel idle), the send
-        is retried on a fresh connection — that retry is safe because the
-        code never ran. Executions on the same kernel are serialized (the
-        kernel runs code serially anyway, and concurrent recv loops on one
-        WebSocket would steal each other's messages).
-
-        Each output dict has:
-          - type: "text" | "image" | "error"
-          - content: str (text or base64 image data)
-          - For text: optional name ("stdout"/"stderr") and result flag
-          - For errors: ename, evalue, traceback
-          - transient: True marks connection-status errors that must NOT be
-            persisted into the notebook (the computation did not produce them)
+        Connections may be retried before sending code. Once a send is attempted,
+        delivery is uncertain on failure and the execute_request is never resent.
         """
         with self._get_exec_lock(kernel_id):
             with self._ws_lock:
                 self._cancelled.discard(kernel_id)
-            max_attempts = 3
-            for attempt in range(max_attempts):
+            for attempt in range(3):
                 try:
                     ws = self._get_ws(kernel_id)
-                    outputs, execution_count = self._execute_on_ws(
-                        ws, kernel_id, code, timeout
-                    )
-                    self._touch_ws(kernel_id)
-                    return {
-                        "outputs": outputs,
-                        "execution_count": execution_count,
-                    }
-                except _KernelDiedOnProbe as e:
-                    return {
-                        "outputs": [_kernel_died_error(str(e))],
-                        "execution_count": None,
-                    }
-                except websocket.WebSocketBadStatusException as e:
-                    # 404 on the channels handshake: the kernel id is gone
-                    # (culled, removed after repeated crashes, or shut down).
-                    # Retrying cannot help.
+                    break
+                except _KernelDiedOnProbe as exc:
+                    error = _kernel_died_error(str(exc))
+                    break
+                except _WS_CONNECTION_ERRORS as exc:
                     self._close_ws(kernel_id)
-                    if getattr(e, "status_code", None) == 404:
-                        return {
-                            "outputs": [_kernel_gone_error()],
-                            "execution_count": None,
-                        }
-                    if attempt < max_attempts - 1 and not self._was_cancelled(kernel_id):
-                        continue
-                    return {
-                        "outputs": [_kernel_died_error(str(e))],
-                        "execution_count": None,
-                    }
-                except _WS_CONNECTION_ERRORS:
-                    self._close_ws(kernel_id)
+                    if getattr(exc, "status_code", None) == 404:
+                        error = _kernel_gone_error()
+                        break
                     if self._was_cancelled(kernel_id):
-                        # cancel_execution closed the socket on purpose —
-                        # do not reconnect and re-send the cancelled code.
-                        return {
-                            "outputs": [_execution_cancelled_error()],
-                            "execution_count": None,
-                        }
-                    if attempt < max_attempts - 1:
-                        continue
-                    # Out of attempts. Ask the server what actually happened
-                    # before wording the error: a gone kernel, a lost request
-                    # (idle kernel, never delivered — the cell did NOT run),
-                    # or a kernel still busy (delivery unknown).
-                    state = self._kernel_exec_state(kernel_id)
-                    if state is None:
-                        err = _kernel_gone_error()
-                    elif state == "idle":
-                        err = _request_not_delivered_error()
-                    else:
-                        err = _connection_lost_error(still_running=True)
-                    return {"outputs": [err], "execution_count": None}
+                        error = _execution_cancelled_error()
+                        break
+                    if attempt == 2:
+                        error = _request_not_delivered_error()
+                        break
+            else:
+                raise AssertionError("unreachable")
+            if "error" in locals():
+                return {"outputs": [error], "execution_count": None,
+                        "started": False, "completed": False,
+                        "not_executed": True, "output_capture_complete": False}
+            result = self._execute_on_ws(
+                ws, kernel_id, code, timeout,
+                on_event=on_event, cancel_event=cancel_event,
+            )
+            self._touch_ws(kernel_id)
+            return result
 
     def execute_code(
         self, kernel_id: str, code: str, timeout: int | None = None
@@ -570,229 +505,210 @@ class JupyterLabClient:
         return {"type": "image", "content": base64.b64encode(buf.getvalue()).decode("ascii")}
 
     def _execute_on_ws(
-        self,
-        ws: websocket.WebSocket,
-        kernel_id: str,
-        code: str,
-        timeout: int | None,
-    ) -> tuple[list[dict], int | None]:
-        """Send one execute_request and collect outputs until idle.
-
-        Returns (outputs, execution_count). Raises ConnectionError when the
-        request was verifiably never processed (socket dropped, no reply
-        parented to the request, kernel idle) so the caller can safely
-        re-send on a fresh connection.
-        """
-        if self._was_cancelled(kernel_id):
-            return [_execution_cancelled_error()], None
+        self, ws, kernel_id: str, code: str, timeout: int | None,
+        *, on_event=None, cancel_event=None,
+    ) -> dict:
+        """Capture parented messages until idle. Reconnects only listen."""
+        outputs = []
+        execution_count = None
+        started = completed = gap = False
+        connection_error = None
         msg_id = str(uuid.uuid4())
+        kernel_session = None
+        seen_messages = set()
+        pending_clear = False
+
+        def emit(kind, **fields):
+            if on_event:
+                on_event({"type": kind, "msg_id": msg_id, **fields})
+
+        def result(**extra):
+            return {
+                "outputs": outputs, "execution_count": execution_count,
+                "started": started, "completed": completed,
+                "output_capture_complete": completed and not gap,
+                "connection_error": connection_error, **extra,
+            }
+
+        def cancelled():
+            return self._was_cancelled(kernel_id) or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        if cancelled():
+            outputs.append(_execution_cancelled_error())
+            return result(not_executed=True)
         execute_msg = {
             "header": {
-                "msg_id": msg_id,
-                "msg_type": "execute_request",
-                "username": "",
-                "session": str(uuid.uuid4()),
+                "msg_id": msg_id, "msg_type": "execute_request",
+                "username": "", "session": self._session_id,
                 "version": "5.3",
             },
-            "parent_header": {},
-            "metadata": {},
+            "parent_header": {}, "metadata": {}, "buffers": [],
             "content": {
-                "code": code,
-                "silent": False,
-                "store_history": True,
-                "user_expressions": {},
-                "allow_stdin": False,
-                "stop_on_error": True,
+                "code": code, "silent": False, "store_history": True,
+                "user_expressions": {}, "allow_stdin": False, "stop_on_error": True,
             },
-            "buffers": [],
             "channel": "shell",
         }
-        ws.send(json.dumps(execute_msg))
+        # Persist the request identity before attempting delivery.
+        emit("submitted")
+        if cancelled():
+            outputs.append(_execution_cancelled_error())
+            return result(not_executed=True)
+        try:
+            ws.send(json.dumps(execute_msg))
+        except _WS_CONNECTION_ERRORS:
+            self._close_ws(kernel_id)
+            outputs.append(_connection_lost_error())
+            return result()
 
-        outputs: list[dict] = []
-        execution_count: int | None = None
-        ws.settimeout(RECV_POLL_INTERVAL)
+        poll_interval = 1 if cancel_event is not None else RECV_POLL_INTERVAL
+        ws.settimeout(poll_interval)
         start_time = time.time()
-        saw_reply = False  # any message parented to our request
         reconnects = 0
-        reconnected = False  # True once we have reconnected after a drop
-
+        cancel_time = None
         while True:
-            # Enforce the caller's timeout in the main loop, not only in the
-            # recv-timeout branch: a cell that streams output more often than
-            # every RECV_POLL_INTERVAL seconds never times out on recv, so
-            # the deadline must be checked (and the socket timeout shortened)
-            # here or it is never enforced at all.
+            if cancelled() and cancel_time is None:
+                cancel_time = time.time()
+                try:
+                    self.interrupt_kernel(kernel_id)
+                except Exception as exc:
+                    logger.warning("Kernel interrupt failed: %s", exc)
+                    emit("cancel_error", message=str(exc))
+            if cancel_time is not None and time.time() - cancel_time >= 10:
+                outputs.append({**_execution_cancelled_error(), "transient": True,
+                                "evalue": "Interrupt requested; execution completion is unconfirmed."})
+                break
             if timeout is not None:
-                remaining_t = timeout - (time.time() - start_time)
-                if remaining_t <= 0:
+                remaining = timeout - (time.time() - start_time)
+                if remaining <= 0:
                     outputs.append(_execution_timeout_error(timeout))
                     break
-                ws.settimeout(min(RECV_POLL_INTERVAL, max(0.1, remaining_t)))
+                ws.settimeout(min(poll_interval, max(0.1, remaining)))
             try:
                 raw = ws.recv()
                 if not raw:
-                    # A close frame makes recv() return '' — the peer hung
-                    # up. Handle it exactly like a dropped socket (letting
-                    # it through would crash json.loads with the cryptic
-                    # "Expecting value: line 1 column 1 (char 0)").
-                    raise websocket.WebSocketConnectionClosedException(
-                        "connection closed by peer (empty frame)"
-                    )
+                    raise websocket.WebSocketConnectionClosedException("empty close frame")
             except websocket.WebSocketTimeoutException:
                 elapsed = time.time() - start_time
-                if timeout is not None and elapsed >= timeout:
-                    outputs.append(_execution_timeout_error(timeout))
-                    break
-                if (
-                    not saw_reply
-                    and not reconnected
-                    and elapsed >= _SILENT_REQUEST_TIMEOUT
-                ):
-                    # The kernel echoes status/execute_input as soon as it
-                    # DEQUEUES a request. On a healthy socket, total silence
-                    # means the request is either queued behind other work
-                    # (kernel busy — keep waiting, echoes will come) or was
-                    # lost, e.g. channels not bridged yet (kernel idle —
-                    # only then is re-sending on a fresh socket safe).
-                    # Blindly re-sending while busy queues duplicate
-                    # executions behind the running code.
+                if gap or (not started and elapsed >= _SILENT_REQUEST_TIMEOUT):
                     state = self._kernel_exec_state(kernel_id)
                     if state is None:
                         outputs.append(_kernel_gone_error())
                         break
                     if state == "idle":
-                        raise ConnectionError(
-                            "no kernel response to execute_request after "
-                            f"{int(elapsed)}s with the kernel idle — the "
-                            "request was lost"
-                        )
-                # After a reconnect we may have missed the final idle broadcast
-                # (it can arrive during the channel handshake); poll REST so a
-                # finished cell doesn't wait out the whole timeout.
-                if reconnected and self._kernel_exec_state(kernel_id) == "idle":
-                    outputs.append(_connection_lost_error(still_running=False))
-                    break
-                logger.debug("Waiting for kernel output (%.0fs elapsed)", elapsed)
+                        outputs.append(_connection_lost_error(still_running=False))
+                        break
                 continue
             except _WS_CONNECTION_ERRORS:
-                # The socket broke — but a broken socket is NOT a dead kernel.
-                # Evict it, then ask the server whether the kernel is actually
-                # still alive before declaring death.
                 self._close_ws(kernel_id)
                 if self._was_cancelled(kernel_id):
                     outputs.append(_execution_cancelled_error())
                     break
+                gap = True
+                connection_error = "ConnectionLost"
+                emit("connection_lost")
                 state = self._kernel_exec_state(kernel_id)
-                if state is None:                  # kernel really is gone
+                if state is None:
                     outputs.append(_kernel_gone_error())
                     break
-                if not saw_reply and not reconnected and state == "idle":
-                    # The socket died before the kernel echoed ANYTHING for
-                    # our request and the kernel is idle: the request was
-                    # sent into an already-dead socket (the classic
-                    # first-call-after-idle failure) and never executed.
-                    # Raise so execute() re-sends on a fresh connection —
-                    # safe, because the code never ran.
-                    raise ConnectionError(
-                        "execute_request lost on a stale WebSocket "
-                        "(no kernel reply, kernel idle)"
-                    )
-                if state == "idle":                # cell finished during the drop
+                if state == "idle":
                     outputs.append(_connection_lost_error(still_running=False))
                     break
-                # Kernel still busy: reconnect and keep listening. Do NOT
-                # re-send the code — it is already running on the kernel.
+                # Readiness probes use shell requests, which wait behind a long
+                # execution. Reconnect without a probe and keep the same parent id.
                 if reconnects < _MAX_RECONNECTS:
                     reconnects += 1
                     try:
-                        ws = self._get_ws(kernel_id)
-                        ws.settimeout(RECV_POLL_INTERVAL)
-                        reconnected = True
+                        ws = self._get_ws(kernel_id, probe=False)
+                        ws.settimeout(poll_interval)
                         continue
                     except _WS_CONNECTION_ERRORS:
                         pass
-                outputs.append(_connection_lost_error(still_running=True))
+                outputs.append(_connection_lost_error())
                 break
 
-            msg = json.loads(raw)
-
-            # Detect kernel death/restart BEFORE filtering by parent_msg_id.
-            # JupyterLab broadcasts these on IOPub with no parent_header,
-            # so the parent_msg_id filter would skip them.
-            msg_type = msg.get("msg_type") or msg.get("header", {}).get(
-                "msg_type", ""
-            )
-            if msg_type == "status":
-                exec_state = msg["content"].get("execution_state")
-                if exec_state in ("restarting", "dead"):
-                    # Evict the WS: death broadcasts buffered in this socket
-                    # would otherwise poison the next execution, which could
-                    # send its request and then immediately read a stale
-                    # 'restarting' message.
-                    self._close_ws(kernel_id)
-                    outputs.append(
-                        _kernel_died_error(f"kernel {exec_state}")
-                    )
-                    break
-
-            # Only process messages that are replies to our request
-            parent_msg_id = msg.get("parent_header", {}).get("msg_id", "")
-            if parent_msg_id != msg_id:
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                gap = True
+                connection_error = "InvalidKernelMessage"
+                emit("connection_lost")
                 continue
-            saw_reply = True
-
-            # In[n] number: echoed on execute_input as soon as the kernel
-            # accepts the request, and again on execute_reply/execute_result.
+            header = msg.get("header", {})
+            msg_type = msg.get("msg_type") or header.get("msg_type", "")
+            content = msg.get("content", {})
+            if msg_type == "status" and content.get("execution_state") in ("restarting", "dead"):
+                self._close_ws(kernel_id)
+                outputs.append(_kernel_died_error(content["execution_state"]))
+                break
+            if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            incoming_session = header.get("session")
+            if kernel_session and incoming_session and incoming_session != kernel_session:
+                self._close_ws(kernel_id)
+                outputs.append(_kernel_died_error("kernel session changed"))
+                break
+            kernel_session = incoming_session or kernel_session
+            incoming_id = header.get("msg_id")
+            if incoming_id:
+                if incoming_id in seen_messages:
+                    continue
+                seen_messages.add(incoming_id)
+            if not started:
+                started = True
+                emit("started")
             if msg_type in ("execute_input", "execute_reply", "execute_result"):
-                ec = msg.get("content", {}).get("execution_count")
-                if ec is not None:
-                    execution_count = ec
-
-            if msg_type == "stream":
-                text = msg["content"].get("text", "")
-                if text:
-                    outputs.append({
-                        "type": "text",
-                        "content": text,
-                        "name": msg["content"].get("name", "stdout"),
-                    })
-
-            elif msg_type == "execute_result":
-                data = msg["content"].get("data", {})
-                if "text/plain" in data:
-                    outputs.append(
-                        {"type": "text", "content": data["text/plain"],
-                         "result": True}
-                    )
+                count = content.get("execution_count")
+                if count is not None:
+                    execution_count = count
+                    emit("execution_count", execution_count=count)
+            if msg_type == "clear_output":
+                pending_clear = content.get("wait", False)
+                if not pending_clear:
+                    outputs.clear()
+                    emit("clear_output")
+                continue
+            new_outputs = []
+            if msg_type == "stream" and content.get("text"):
+                new_outputs.append({"type": "text", "content": content["text"],
+                                    "name": content.get("name", "stdout")})
+            elif msg_type in ("execute_result", "display_data", "update_display_data"):
+                data = content.get("data", {})
+                if "text/plain" in data and (msg_type == "execute_result" or not any(
+                    mime in data for mime in ("image/png", "image/jpeg")
+                )):
+                    out = {"type": "text", "content": data["text/plain"]}
+                    if msg_type == "execute_result":
+                        out["result"] = True
+                    new_outputs.append(out)
                 if "image/png" in data:
-                    outputs.append(self._parse_png(data["image/png"]))
+                    new_outputs.append(self._parse_png(data["image/png"]))
                 elif "image/jpeg" in data:
-                    outputs.append(self._parse_jpeg(data["image/jpeg"]))
-
-            elif msg_type == "display_data":
-                data = msg["content"].get("data", {})
-                if "image/png" in data:
-                    outputs.append(self._parse_png(data["image/png"]))
-                elif "image/jpeg" in data:
-                    outputs.append(self._parse_jpeg(data["image/jpeg"]))
-                elif "text/plain" in data:
-                    outputs.append(
-                        {"type": "text", "content": data["text/plain"]}
-                    )
-
+                    new_outputs.append(self._parse_jpeg(data["image/jpeg"]))
+                # Keep display replacements in the capture history as received.
             elif msg_type == "error":
-                outputs.append(
-                    {
-                        "type": "error",
-                        "ename": msg["content"].get("ename", ""),
-                        "evalue": msg["content"].get("evalue", ""),
-                        "traceback": msg["content"].get("traceback", []),
-                    }
-                )
-
-            elif msg_type == "status":
-                if msg["content"].get("execution_state") == "idle":
-                    break
-
-        return outputs, execution_count
+                new_outputs.append({"type": "error", "ename": content.get("ename", ""),
+                                    "evalue": content.get("evalue", ""),
+                                    "traceback": content.get("traceback", [])})
+            elif msg_type == "execute_reply" and content.get("status") == "error":
+                if not any(out["type"] == "error" for out in outputs):
+                    new_outputs.append({"type": "error", "ename": content.get("ename", "Error"),
+                                        "evalue": content.get("evalue", ""),
+                                        "traceback": content.get("traceback", [])})
+            elif msg_type == "execute_reply" and content.get("status") == "aborted":
+                new_outputs.append({"type": "error", "ename": "ExecutionAborted",
+                                    "evalue": "Kernel aborted this request.", "traceback": []})
+            elif msg_type == "status" and content.get("execution_state") == "idle":
+                completed = True
+                emit("completed", output_capture_complete=not gap)
+                break
+            if new_outputs:
+                if pending_clear:
+                    outputs.clear()
+                    emit("clear_output")
+                    pending_clear = False
+                outputs.extend(new_outputs)
+                emit("outputs", outputs=new_outputs)
+        return result()

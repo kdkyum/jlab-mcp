@@ -132,62 +132,37 @@ class TestExecuteOnFakeWS:
         assert "k1" not in client._ws_cache
         assert ws.closed
 
-    def test_lost_request_is_retried_on_fresh_socket(self):
-        """The idle-gap failure: the cached socket dies before the kernel
-        echoes anything and the kernel is idle — the request was never
-        delivered, so the client must re-send it on a fresh connection
-        (safe: the code never ran) instead of reporting a bogus
-        'cell already finished'."""
+    def test_disconnect_before_acknowledgement_never_resends(self):
+        """An idle kernel may have finished before its replies were lost."""
         ws = FakeWS([websocket.WebSocketConnectionClosedException()])
         client = _client_with_ws("k1", ws)
-        fresh = FakeWS([STREAM, IDLE])
-        with patch.object(
-            client, "_kernel_exec_state", return_value="idle"
-        ), patch(
-            "jlab_mcp.jupyter_client.websocket.create_connection",
-            return_value=fresh,
-        ) as cc:
-            outputs = client.execute_code("k1", "x = 1")
-        assert cc.call_count == 1
-        assert outputs == [
-            {"type": "text", "content": "hello\n", "name": "stdout"},
-        ]
-        assert len(fresh.sent) == 1  # the execute_request WAS re-sent
+        with patch.object(client, "_kernel_exec_state", return_value="idle"), patch(
+            "jlab_mcp.jupyter_client.websocket.create_connection"
+        ) as connect:
+            result = client.execute("k1", "counter += 1")
+        connect.assert_not_called()
+        assert len(ws.sent) == 1
+        assert not result["completed"]
+        assert not result.get("not_executed")
+        assert result["outputs"][-1]["ename"] == "ConnectionLost"
+        assert "uncertain" in result["outputs"][-1]["evalue"]
 
-    def test_lost_request_reports_not_executed_when_retries_fail(self):
-        """If every reconnect fails too, the error must say the cell did
-        NOT execute — never 'the cell already finished'."""
-        ws = FakeWS([websocket.WebSocketConnectionClosedException()])
-        client = _client_with_ws("k1", ws)
-        with patch.object(
-            client, "_kernel_exec_state", return_value="idle"
-        ), patch(
-            "jlab_mcp.jupyter_client.websocket.create_connection",
-            side_effect=ConnectionRefusedError(),
-        ):
-            outputs = client.execute_code("k1", "x = 1")
-        err = outputs[-1]
-        assert err["ename"] == "ConnectionLost"
-        assert "did NOT execute" in err["evalue"]
-        assert err["not_executed"] is True
-        assert err["transient"] is True
-        assert "k1" not in client._ws_cache
+    def test_failed_handshakes_report_no_request_sent(self):
+        client = JupyterLabClient("localhost", 8888, "tok")
+        with patch("jlab_mcp.jupyter_client.websocket.create_connection",
+                   side_effect=ConnectionRefusedError()):
+            result = client.execute("k1", "counter += 1")
+        assert result["not_executed"] is True
+        assert result["outputs"][-1]["transient"] is True
+        assert "No execute_request was sent" in result["outputs"][-1]["evalue"]
 
-    def test_empty_close_frame_is_a_drop_not_a_json_error(self):
-        """recv() returning '' (peer sent a close frame) must be handled as
-        a connection drop, not crash with 'Expecting value: line 1
-        column 1 (char 0)'."""
+    def test_empty_close_frame_reports_uncertain_delivery(self):
         ws = FakeWS([""])
         client = _client_with_ws("k1", ws)
-        fresh = FakeWS([STREAM, IDLE])
-        with patch.object(
-            client, "_kernel_exec_state", return_value="idle"
-        ), patch(
-            "jlab_mcp.jupyter_client.websocket.create_connection",
-            return_value=fresh,
-        ):
-            outputs = client.execute_code("k1", "x = 1")
-        assert outputs[0]["content"] == "hello\n"
+        with patch.object(client, "_kernel_exec_state", return_value="idle"):
+            result = client.execute("k1", "counter += 1")
+        assert result["outputs"][0]["ename"] == "ConnectionLost"
+        assert not result["output_capture_complete"]
 
     def test_idle_probe_evicts_silently_dead_socket(self):
         """A cached socket that no longer answers the kernel_info probe is
@@ -295,23 +270,18 @@ class TestExecuteOnFakeWS:
         assert rest_calls               # it DID consult the kernel state
         assert len(ws.sent) == 1        # and never re-sent the code
 
-    def test_silence_with_idle_kernel_resends(self):
-        """Silence past the threshold with an IDLE kernel = lost request:
-        safe to re-send on a fresh socket."""
+    def test_silence_with_idle_kernel_reports_uncertainty(self):
         ws = FakeWS([websocket.WebSocketTimeoutException()])
         client = _client_with_ws("k1", ws)
-        fresh = FakeWS([STREAM, IDLE])
-        with patch.object(
-            client, "_kernel_exec_state", return_value="idle"
-        ), patch(
+        with patch.object(client, "_kernel_exec_state", return_value="idle"), patch(
             "jlab_mcp.jupyter_client._SILENT_REQUEST_TIMEOUT", 0
-        ), patch(
-            "jlab_mcp.jupyter_client.websocket.create_connection",
-            return_value=fresh,
-        ):
-            outputs = client.execute_code("k1", "x = 1")
-        assert outputs[0]["content"] == "hello\n"
-        assert len(fresh.sent) == 1  # re-sent on the fresh socket
+        ), patch("jlab_mcp.jupyter_client.websocket.create_connection") as connect:
+            result = client.execute("k1", "counter += 1")
+        connect.assert_not_called()
+        assert len(ws.sent) == 1
+        assert not result.get("not_executed")
+        assert not result["completed"]
+        assert result["outputs"][0]["ename"] == "ConnectionLost"
 
     def test_execution_count_is_captured(self):
         """execute() must report the kernel's In[n] number so it can be

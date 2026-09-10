@@ -153,7 +153,7 @@ The MCP server reads this same status file to connect, regardless of mode.
 
 ## 2. MCP Server Connects
 
-When Claude Code starts, it reads your `.mcp.json` and spawns `jlab-mcp` (no args = MCP server mode). The MCP server communicates with Claude Code over **stdin/stdout pipes** and advertises 13 tools + 1 resource.
+When Claude Code starts, it reads your `.mcp.json` and spawns `jlab-mcp` (no args = MCP server mode). The MCP server communicates with Claude Code over **stdin/stdout pipes** and advertises the tools listed in [README.md](README.md#mcp-tools), plus one status resource.
 
 The MCP server **does not manage SLURM** — it only reads the status file written by `jlab-mcp start` to find the running JupyterLab.
 
@@ -183,95 +183,41 @@ check_resources()
 
 This uses a **throwaway kernel** (like `execute_scratch`) so it doesn't pollute your session's namespace. It reads `/proc/meminfo` for memory, `os.getloadavg()` for CPU, and `nvidia-smi` for GPU. No session required — only needs a running JupyterLab server.
 
-## 3. Claude Calls `start_new_notebook`
+## 3. Notebook and kernel attachment
 
-```
-start_new_notebook(experiment_name="my_experiment")
-```
+`create_notebook` creates a document on the shared filesystem. `open_notebook` reads a document. Neither operation contacts JupyterLab. Editing tools can use the notebook path directly.
 
-1. `_get_or_start_server()` reads the status file and connects to JupyterLab
-2. A new **kernel** is created:
-   ```python
-   requests.post("http://ravg1011:18432/api/kernels", json={"name": "python3"})
-   # Returns: {"id": "kernel-uuid-1234"}
-   ```
-3. A new notebook is created on the shared filesystem
-4. Returns: `{"session_id": "031ec533", "notebook_path": "...", "hostname": "ravg1011"}`
+`start_new_notebook` creates the document and calls `start_notebook` to attach a kernel. Other kernels stay running. `start_notebook` first checks in-memory and durable session mappings for that notebook and server. It verifies the recorded kernel against JupyterLab's kernel list. A successful match reuses the kernel; a confirmed absence creates a fresh one. A failed liveness request does not create a replacement.
 
-## 4. Claude Calls `execute_code`
+The response contains session and kernel IDs, the notebook path, kernel reuse/creation flags, status, and cell count. Cell summaries or complete source are opt-in.
 
-```
-execute_code(session_id="031ec533", code="import torch; print(torch.cuda.get_device_name(0))")
-```
+## 4. Execution and captured output
 
-This inserts a new code cell and executes it. The optional `cell_index` parameter controls where the cell is inserted (`-1` = append, default).
+`start_run` reads the notebook once and snapshots stable cell IDs, indices, source, and SHA-256 source hashes. A SQLite transaction records the run and reserves the kernel before its worker starts. A unique request identifier prevents duplicate starts, including concurrent retries and retries after an MCP restart. Another MCP execution on that kernel receives a busy response until the whole run finishes or its uncertainty is explicitly resolved.
 
-### 4a. Open WebSocket to Kernel
+The worker is a daemon thread owned by the MCP process. The tool call returns the run ID while the worker executes cells in order. `run_cell`, `run_cells`, and `execute_code` use the same worker and wait for its result, sending MCP progress notifications during the wait. The SDK can suppress those notifications when the client supplies no progress token; run-status queries do not depend on notification support.
 
-```python
-ws = websocket.create_connection(
-    "ws://ravg1011:18432/api/kernels/kernel-uuid-1234/channels?token=a3f8b2c1..."
-)
-```
+### Kernel messages
 
-### 4b. Send `execute_request` (Jupyter Message Protocol)
+The client sends one `execute_request` for each selected cell. It stores the request identity before attempting the send, then receives messages with that request's parent ID. It records kernel acknowledgement separately from the matching idle message, so status distinguishes cells started from cells completed. Stream text, images, errors, execution counts, and completion events update durable records as they arrive. A long cell's elapsed time and latest output remain queryable without notebook instrumentation.
 
-```python
-ws.send(json.dumps({
-    "header": {"msg_id": "abc123", "msg_type": "execute_request"},
-    "content": {"code": "import torch; print(torch.cuda.get_device_name(0))"},
-    "channel": "shell"
-}))
-```
+The client preserves its session identity when reconnecting and listens for the existing request. It never resends code after an attempted delivery. A missing acknowledgement followed by an idle kernel is ambiguous: the cell may have completed before its replies were lost. Any connection gap leaves `output_capture_complete=false`, even when a subsequent idle message establishes completion. This follows the parent-message and session-identity distinctions in the [Jupyter messaging specification](https://jupyter-client.readthedocs.io/en/stable/messaging.html#general-message-format).
 
-### 4c. Receive Messages Until Kernel Goes Idle
+A restarting/dead broadcast, changed kernel session identity, or a confirmed missing kernel reports kernel death. A closed WebSocket alone reports a connection problem, not loss of all kernel state. Python exceptions have a separate error kind.
 
-```
-<- {"msg_type": "stream",  "content": {"text": "NVIDIA A100-SXM4-80GB"}}  # stdout
-<- {"msg_type": "status",  "content": {"execution_state": "idle"}}        # done
-```
+### Notebook attachment and history
 
-If the code produces a plot (`plt.show()` with `%matplotlib inline`):
+The durable store keeps each execution's exact source and captured original outputs. The notebook writer looks up the current cell by stable ID and compares its current source hash with the executed hash. A moved cell receives its own result. A changed cell keeps its new source and current outputs; the old result remains in run history with `source_mismatch=true`. Save failures are reported separately from execution failures and do not discard captured output.
 
-```
-<- {"msg_type": "display_data", "content": {"data": {"image/png": "iVBOR..."}}}  # base64 PNG
-```
+`get_cell_output` reads attached notebook output. `get_run_output` reads the durable capture, including partial output and results from an older source revision. Both can list output metadata, select an individual output or range, and return a preview or original image. Resizing affects only the returned preview.
 
-#### Kernel Death Detection
+### Cancellation and process loss
 
-If the kernel dies during execution (OOM, segfault, CUDA error), two things can happen on the WebSocket:
+Status and output requests are reads. Their timeout or cancellation does not interrupt a run. `cancel_run` sets a durable cancellation flag. The worker observes that flag, sends an interrupt after its own request has been sent, and captures the resulting output. A confirmed idle message ends the cancellation. If completion cannot be confirmed, the run stays unknown and keeps its kernel reservation. Foreground execution cancellation also sets this flag.
 
-1. **WebSocket closes** — the kernel process is gone, JupyterLab closes the connection. `ws.recv()` raises `WebSocketConnectionClosedException`, caught immediately.
+Run records and outputs use SQLite commits with `synchronous=FULL` under the project's status directory. Each monitor holds an operating-system file lock identifying its ownership. The lock is released when its process dies, so recovery does not confuse a reused process ID with the original monitor.
 
-2. **Kernel auto-restarts** — JupyterLab sends a broadcast status message (no `parent_header`):
-   ```
-   <- {"msg_type": "status", "content": {"execution_state": "restarting"}}
-   ```
-   This is checked **before** the `parent_msg_id` filter so it's not skipped.
-
-Both paths return immediately with a `KernelDied` error:
-```
-Error: KernelDied: Kernel restarting during execution (likely OOM or crash).
-All in-memory state is lost. Start a new session to continue.
-```
-
-Without this detection, a kernel death would cause the WebSocket loop to hang silently for up to 300 seconds (the execution timeout), leaving Claude Code with no feedback.
-
-### 4d. Process Outputs
-
-- **Text** -> returned as string in a list
-- **Images** -> decoded, resized to 2576px max on the long edge, returned as FastMCP `Image` object -> becomes MCP `ImageContent` -> **Claude Code sees the actual plot**
-- **Errors** -> traceback returned as string in a list
-
-### 4e. Save to Notebook
-
-The code and outputs are saved as a cell to `my_experiment.ipynb` on the shared filesystem (appended by default, or inserted at `cell_index` if specified).
-
-### Other Cell Operations
-
-- **`edit_cell`** — Updates cell source without executing. Clears stale outputs. Use `run_cell` afterward to execute.
-- **`run_cell`** — Reads the source of an existing cell, executes it on the kernel, and updates the cell outputs (source unchanged).
-- **`start_notebook`** — Returns code cell contents in the response so Claude has full notebook context without re-reading.
+After an MCP-process crash, another MCP process can query committed output and reuse recorded live kernels. It marks unfinished runs unknown and does not dispatch their remaining cells. The current cell may continue in JupyterLab. Neither a run ID nor a source snapshot recovers output messages that were never received and committed.
 
 ## 5. Shutdown and Cleanup
 
@@ -285,7 +231,7 @@ The **kernel** is stopped, but the **SLURM job stays alive** for other sessions.
 
 ### 5b. User Exits Claude Code
 
-When Claude Code terminates, it kills the MCP server process. Kernels keep running on the JupyterLab server (the MCP server has no shutdown hook), and the SLURM job is untouched. The next `start_new_notebook` shuts down all leftover kernels, and `jlab-mcp stop` tears everything down. The JupyterLab instance keeps running for the next Claude Code session.
+When Claude Code terminates, it kills the MCP server process. Kernels keep running on the JupyterLab server (the MCP server has no shutdown hook), and the SLURM job is untouched. `start_new_notebook` preserves those kernels. Durable session mappings let `start_notebook` reconnect to them. Unfinished run records become unknown. `jlab-mcp stop` stops the server and its kernels.
 
 ### 5c. `jlab-mcp stop` — Stops JupyterLab
 
@@ -300,7 +246,7 @@ jlab-mcp stop
 
 ### 5d. Kernel Death (OOM / Crash)
 
-If a kernel dies during execution (CUDA OOM, segfault, etc.), JupyterLab auto-restarts the kernel process. The WebSocket detects this immediately via `status: restarting` or connection close and returns a `KernelDied` error to Claude Code. All in-memory state (variables, models, imports) is lost — start a new session to continue.
+If a kernel dies during execution (CUDA OOM, segfault, etc.), JupyterLab auto-restarts the kernel process. A `status: restarting` broadcast or a changed kernel session identity reports `KernelDied`. A closed connection without that evidence remains a connection failure. All in-memory state (variables, models, imports) is lost — start a new session to continue.
 
 ### 5e. Server Death (Walltime / Preemption / Crash)
 

@@ -12,6 +12,7 @@ them through asyncio.run() with a stub context (report_progress no-op).
 """
 
 import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -66,12 +67,7 @@ def text_of(result):
 
 @pytest.fixture
 def session():
-    """A fresh session per test.
-
-    start_new_notebook shuts down ALL existing kernels/sessions (single
-    active session contract), so a shared module-scoped session would be
-    silently killed by any test that starts its own notebook.
-    """
+    """A fresh session per test, preserving other notebooks and their kernels."""
     result = start_new_notebook(experiment_name="test_integration")
     yield result
     try:
@@ -125,7 +121,7 @@ class TestExecuteCode:
         assert any("hello world" in str(item) for item in result)
 
     @pytest.mark.skipif(
-        config.RUN_MODE == "local",
+        config.RUN_MODE == "local" or os.environ.get("JLAB_MCP_TEST_LOCAL") == "1",
         reason="GPU only expected on SLURM compute nodes",
     )
     def test_gpu_available(self, session):
@@ -342,14 +338,14 @@ class TestStartNotebook:
             shutdown_session(session_id=s2["session_id"])
 
     def test_returns_cells(self):
-        """start_notebook returns code cells in the response."""
+        """Source is returned when explicitly requested."""
         s1 = start_new_notebook(experiment_name="test_cells_return")
         execute(s1["session_id"], "x = 1")
         execute(s1["session_id"], "y = 2")
         nb_path = s1["notebook_path"]
         shutdown_session(session_id=s1["session_id"])
 
-        s2 = start_notebook(notebook_path=nb_path)
+        s2 = start_notebook(notebook_path=nb_path, include_cells="source")
         try:
             assert "cells" in s2
             cells = s2["cells"]
@@ -365,20 +361,18 @@ class TestStartNotebook:
             start_notebook(notebook_path="/etc/passwd")
 
 
-class TestSingleSessionContract:
-    def test_new_notebook_shuts_down_previous(self):
-        """start_new_notebook kills all existing kernels and sessions —
-        exactly one active session at a time."""
-        sa = start_new_notebook(experiment_name="test_auto_a")
-        sb = start_new_notebook(experiment_name="test_auto_b")
+class TestMultipleSessions:
+    def test_new_notebook_preserves_previous_kernel(self):
+        sa = start_new_notebook(experiment_name="test_preserve_a")
+        execute(sa["session_id"], "model_state = 42")
+        sb = start_new_notebook(experiment_name="test_preserve_b")
         try:
             assert sa["job_id"] == sb["job_id"]
-            assert sa["hostname"] == sb["hostname"]
-            assert sa["session_id"] not in sessions
+            assert sa["session_id"] in sessions
             assert sb["session_id"] in sessions
-            result = execute(sb["session_id"], "print('only_session')")
-            assert "only_session" in text_of(result)
+            assert "42" in text_of(execute(sa["session_id"], "print(model_state)"))
         finally:
+            shutdown_session(session_id=sa["session_id"])
             shutdown_session(session_id=sb["session_id"])
 
 
@@ -535,7 +529,7 @@ class TestPingAndStatus:
     def test_status_resource(self, session):
         status = run(server_status())
         assert "active_sessions" in status
-        assert status["active_sessions"] == 1
+        assert status["active_sessions"] >= 1
         assert session["session_id"] in status["sessions"]
         assert "server" in status
         assert status["server"]["healthy"] is True

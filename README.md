@@ -184,44 +184,100 @@ No `env` block is needed: on first use the agent surveys the cluster (`sinfo`) a
 
 The MCP server uses the working directory to find `.venv` for the compute node. Claude Code launches from your project directory, so it picks up the right venv automatically.
 
-## MCP Tools
+## MCP tools
 
 | Tool | Description |
 |---|---|
-| `start_server` | Launch the JupyterLab server in the background (spawns `jlab-mcp start` detached). On first use the agent asks the user for a run mode (`slurm`/`local`) — and, for SLURM, the walltime and resources (`time_limit`, `partition`, `gres`, `cpus`, `mem_mb`), grounded in a live `sinfo` survey of the cluster's partitions (GPU types, walltime ceilings, CPUs/memory per node) returned alongside the question. Choices are saved per project and reused; explicit args update them. Bootstraps a bare project with `uv init`/`uv add jupyterlab` if needed |
-| `wait_for_server` | Monitor server startup (bootstrap, queue wait, health check) with MCP progress keepalives; returns when the server is ready, errored, or timed out. Auto-resumes a lapsed SLURM queue wait |
-| `start_new_notebook` | Start kernel on shared server, create empty notebook (never overwrites — duplicate names get `_2`, `_3`, …). Optional `notebook_path` (directory or full `.ipynb` path, within the notebook dir) controls where it lives. Shuts down all previous kernels/sessions first |
-| `start_notebook` | Open an existing notebook, reusing its live kernel if one exists (state preserved); otherwise starts a fresh kernel. Returns cell contents |
-| `list_cells` | List ALL cells (code **and** markdown) with index, type, first line, execution count, output/error flags — no more hand-tracking indices after insertions |
-| `execute_code` | Insert new code cell and execute it (supports positional insertion, optional per-call `timeout`) |
-| `edit_cell` | Edit code cell source only, no execution (clears stale outputs) |
-| `run_cell` | Run existing cell without modifying its source (optional per-call `timeout`) |
-| `run_cells` | Run a range of cells in order (defaults = run all; markdown skipped). Stops on first error by default; kernel death/connection loss always stops it |
-| `get_cell_output` | Fetch a cell's saved outputs from the notebook after the fact (recover backgrounded/long runs); text tail-truncated via `max_chars`, images summarized unless `include_images=true` |
-| `add_markdown` | Add markdown cell to notebook (supports positional insertion) |
-| `edit_markdown` | Edit an existing markdown cell's content |
-| `delete_cell` | Delete a cell (code or markdown) by index |
-| `execute_scratch` | Run code on a utility kernel (no notebook save, no session state) |
-| `interrupt_kernel` | Interrupt running execution without shutting down the session |
-| `shutdown_session` | Stop kernel (SLURM job stays alive) |
-| `ping` | Health check — reachability, kernels mapped to their sessions/notebooks, SLURM walltime remaining (warns below `JLAB_MCP_WALLTIME_WARN_SECONDS`, default 3600), and detects a walltime-killed job (`status: job_ended`) |
-| `check_resources` | Check CPU, memory, and GPU usage on the compute node (no session needed) |
+| `start_server` | Launch JupyterLab in the background through `jlab-mcp start`. Saves the selected local or SLURM mode and resource options per project |
+| `wait_for_server` | Monitor server startup with MCP progress notifications |
+| `create_notebook` | Create an empty notebook without starting a kernel; existing filenames receive a numeric suffix |
+| `open_notebook` | Read a document without a kernel; optional `include_cells="summary"` or `"source"` |
+| `start_new_notebook` | Create a notebook and its kernel, preserving every existing kernel |
+| `start_notebook` | Attach to a notebook and report `kernel_reused`, `kernel_created`, kernel status, and cell count. Source requires `include_cells="source"` |
+| `list_cells` | List code and Markdown cells with stable `cell_id`, index, `source_hash`, and output counts |
+| `get_cell` | Read one cell by ID or index, with optional source and execution history |
+| `add_code_cell` | Insert source without executing code or advancing the kernel execution count |
+| `edit_cell` | Edit code without execution. Changed source clears current outputs; identical source preserves them |
+| `add_markdown`, `edit_markdown` | Insert or edit Markdown without execution |
+| `delete_cell` | Delete a cell by stable ID or index |
+| `batch_edit` | Validate insert, edit, delete, and move operations before applying them in one notebook save |
+| `start_run` | Start a background run and return a durable run ID. Supports cell ranges, explicit cell IDs, and idempotent `request_id` retries |
+| `get_run_status` | Query started and completed cells, elapsed times, latest text, errors, and capture/save status |
+| `get_run_output` | Retrieve captured output while a cell runs or after it finishes, including results for old source revisions |
+| `cancel_run` | Explicitly interrupt a run without shutting down its kernel |
+| `execute_code` | Insert and execute a cell in the foreground, with durable run history |
+| `run_cell`, `run_cells` | Execute existing source in the foreground with the same run records and kernel reservations |
+| `get_cell_output` | Read saved notebook output with optional output selection, image previews, original images, and metadata |
+| `execute_scratch` | Execute diagnostic code on a temporary kernel without a notebook |
+| `interrupt_kernel` | Send an interrupt to a session's kernel |
+| `shutdown_session` | Explicitly stop one kernel; other kernels and the JupyterLab server remain available |
+| `ping` | Check server reachability, list kernels and notebook associations, and report SLURM walltime |
+| `check_resources` | Inspect CPU, memory, and GPU usage through a temporary kernel |
 
-Notes:
+Resource: `jlab-mcp://server/status` returns server information and active sessions.
 
-- Cells executed through the tools record real `execution_count` numbers (`In [n]`) in the saved notebook.
-- Notebook writes are serialized by a per-session lock — concurrent `add_markdown`/`edit_cell`/`run_cell` calls cannot lose each other's changes.
-- A connection drop is never written into the notebook as a fake cell output. If the request provably never reached the kernel (the classic first-call-after-an-idle-gap drop), it is retried automatically on a fresh connection; if that also fails, the error says explicitly that the cell did **not** execute.
+### Background runs
 
-Resource: `jlab-mcp://server/status` — returns shared server info and active sessions.
+`start_run` snapshots the selected cell IDs and exact source before execution. Index ranges are inclusive; `cell_ids` executes IDs in the supplied order. Markdown is skipped. A second execution request on the same kernel returns `state="busy"` and `active_run_id`. This reservation covers the whole run, including foreground execution tools. It does not control requests sent directly from JupyterLab or other kernel clients.
 
-### Session Lifecycle
+```python
+run = start_run(session_id="SESSION", request_id="training-attempt-1")
+get_run_status(run_id=run["run_id"], include_cells=True)
+get_run_output(run_id=run["run_id"], cell_id="CELL")
+```
 
-- **`start_new_notebook`**: Creates a new kernel and a new notebook. Any previously running kernels/sessions are shut down (one active session at a time)
-- **`start_notebook`**: Opens an existing notebook. If a session with a live kernel already exists for it, that session is returned with all state preserved; otherwise a fresh kernel is started
-- **Restart kernel**: `shutdown_session` + `start_notebook(same_path)` = fresh kernel on same notebook
-- **`shutdown_session`**: Kills the kernel only. The SLURM job keeps running.
-- **SLURM job dies**: Next tool call returns an error pointing the agent at `start_server` (or run `jlab-mcp start` manually).
+A retry with the same `request_id` and execution parameters returns the existing run, even if its source has since changed. Reusing that identifier with different parameters returns a conflict. Request identifiers are unique within the project's run store. No automatic history expiration is applied.
+
+| State | Meaning |
+|---|---|
+| `queued` | The run is recorded and its worker is starting |
+| `running` | The worker is dispatching or monitoring cells |
+| `cancelling` | Cancellation was requested; the worker is waiting for execution to finish |
+| `completed` | Every selected cell completed without a reported execution error |
+| `failed` | One or more cells failed; `error_kind` distinguishes Python exceptions from failures before delivery. `stop_on_error` controls whether later cells run |
+| `cancelled` | The run was cancelled, with no remaining cells dispatched |
+| `kernel_died` | Kernel death, restart, or removal was detected |
+| `unknown` | Execution outcome cannot be established; the kernel remains reserved |
+
+`started_code_cells` counts cells acknowledged by the kernel. `completed_code_cells` counts cells whose execution reached the matching idle message, including cells that raised a Python exception. Neither count estimates training steps or loop iterations. `current_cell.index` is the index at the time of the source snapshot.
+
+Status and output queries do not control execution. Cancelling a query or allowing it to time out leaves the run alone. `cancel_run` requests an interrupt; an unconfirmed interrupt remains uncertain. A foreground execution call retains its cancellation behavior and requests cancellation of its run. Per-cell `timeout` limits monitoring, not kernel computation; an expired timeout produces `unknown` and requires explicit cancellation before another run can use that kernel.
+
+### Durable capture and recovery
+
+The project stores run records, source snapshots, received outputs, and session mappings in `STATUS_DIR/runs/runs.sqlite3`. SQLite commits captured outputs with `synchronous=FULL`. Image originals are retained. `get_run_status` reports notebook attachment through `outputs_saved` and durable capture through `captured_outputs_saved`; per-cell details distinguish `notebook_saved`, `capture_saved`, `output_capture_complete`, `save_error`, and `capture_error`.
+
+Background workers live in the MCP process. They continue after a start response and across client reconnections while that process stays alive. If the MCP process exits, the kernel may continue the current cell, but the remaining cells are not dispatched. A new MCP process recovers the saved run and session mappings. Unfinished runs become `unknown` and are never restarted automatically. Captured messages remain retrievable; messages not received and committed before the crash cannot be promised recoverable.
+
+A WebSocket reconnect listens for the existing request without resending code. Any connection gap marks output capture incomplete. Python exceptions, connection failures, and kernel death have separate status fields. An idle kernel after a disconnect does not establish whether a request finished or never arrived.
+
+### Source revisions and document edits
+
+Editing and reading tools accept either `session_id` or `notebook_path`. Paths stay within `JLAB_MCP_NOTEBOOK_DIR`. `create_notebook` and `open_notebook` need no JupyterLab server. Cell edits, deletion, execution, and output retrieval accept stable cell IDs; integer indices remain available. `expected_source_hash` on edits and deletion returns a conflict with the current source instead of overwriting a changed cell. `batch_edit` supports the same check per operation and leaves the document unchanged if validation fails.
+
+Each execution records its run ID, cell ID, exact source hash, execution count, and timestamps. Before saving results as current notebook output, the writer compares that hash with the cell's current source. Moving a cell preserves its output association. Editing its source during execution leaves the old result in run history and reports `source_mismatch`; it does not attach that result to the new source. `get_run_output(include_source=true)` retrieves the executed source alongside its result.
+
+Identical-source edits preserve the file and outputs. Changed source clears current outputs. Earlier tool executions remain available by run ID. `edit_cell(preserve_history=true)` also copies the previous outputs and source into cell metadata, including outputs that predate run tracking; `get_cell(include_history=true)` reads that history.
+
+Notebook writes use a lock shared by all managers for the same file within one MCP process. Revision checks compare the version read by the tool. They cannot lock out a separate JupyterLab process writing the file at the same instant.
+
+### Output and figure selection
+
+Both output tools return a JSON metadata block followed by the selected content. `metadata_only=true` returns counts, output types, image dimensions, and execution provenance. `output_index` selects one output; `start_output` and `end_output` select an inclusive range. Negative indices count from the end. Indices refer to the output entries reported by that tool's metadata, not just images.
+
+```python
+get_cell_output(session_id="SESSION", cell_id="CELL", metadata_only=True)
+get_cell_output(
+	session_id="SESSION", cell_id="CELL", output_index=4,
+	include_images=True, image_resolution="original",
+)
+```
+
+Images are omitted by default. `image_resolution="preview"` caps the longest dimension at `max_image_dimension`, default 2576. `"original"` returns the original captured image. Preview settings never alter saved output. `max_chars` limits returned text to its tail; zero disables truncation.
+
+### Kernel lifecycle
+
+Creating notebook B preserves notebook A's kernel and variables. Opening a notebook reports whether it reused a recorded live kernel or created a fresh one. A failed liveness check leaves the existing session intact and does not create a replacement. Session mappings persist across MCP restarts. `shutdown_session` followed by `start_notebook` starts a fresh kernel for the same document.
 
 ## Testing
 
@@ -229,7 +285,10 @@ Resource: `jlab-mcp://server/status` — returns shared server info and active s
 # Unit tests (no SLURM needed)
 uv run python -m pytest tests/ --ignore=tests/test_tools.py -v
 
-# Integration tests (requires running `jlab-mcp start` first)
+# Isolated local integration tests, using a disposable JupyterLab server
+JLAB_MCP_TEST_LOCAL=1 uv run python -m pytest tests/test_live_runs.py tests/test_tools.py -v --timeout=120
+
+# Existing-server integration tests, after running `jlab-mcp start`
 uv run python -m pytest tests/test_tools.py -v -s --timeout=600
 ```
 

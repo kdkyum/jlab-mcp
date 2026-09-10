@@ -3,7 +3,7 @@
 import nbformat
 import pytest
 
-from jlab_mcp.notebook import NotebookManager
+from jlab_mcp.notebook import NotebookManager, source_hash
 
 
 @pytest.fixture
@@ -398,6 +398,8 @@ class TestListCells:
         assert [c["cell_type"] for c in listing] == ["markdown", "code"]
         assert listing[0] == {
             "index": 0,
+            "cell_id": nb_manager.get_cell_id(nb_path, 0),
+            "source_hash": source_hash("# Title\nintro"),
             "cell_type": "markdown",
             "first_line": "# Title",
             "line_count": 2,

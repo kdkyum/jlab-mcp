@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -8,6 +10,24 @@ from pathlib import Path
 
 import nbformat
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
+
+
+def source_hash(source: str) -> str:
+    """Hash the exact source sent to the kernel, without normalization."""
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+class SourceConflict(ValueError):
+    def __init__(self, cell: dict, index: int):
+        self.current = {
+            "status": "conflict", "cell_id": cell["id"], "index": index,
+            "source": cell["source"], "source_hash": source_hash(cell["source"]),
+        }
+        super().__init__(f"Source changed for cell {cell['id']}")
+
+
+class OutputSourceMismatch(ValueError):
+    """The saved cell no longer contains the executed source."""
 
 
 def _sanitize_filename(name: str) -> str:
@@ -53,8 +73,13 @@ class NotebookManager:
         return _file_lock(nb_path)
 
     @staticmethod
-    def _resolve_cell_index(nb: nbformat.NotebookNode, cell_index: int) -> int:
+    def _resolve_cell_index(nb: nbformat.NotebookNode, cell_index: int | str) -> int:
         """Resolve a cell index (with negative indexing) and bounds-check."""
+        if isinstance(cell_index, str):
+            for index, cell in enumerate(nb.cells):
+                if cell.get("id") == cell_index:
+                    return index
+            raise KeyError(f"No cell with id {cell_index!r}")
         if cell_index < 0:
             cell_index = len(nb.cells) + cell_index
         if cell_index < 0 or cell_index >= len(nb.cells):
@@ -151,15 +176,18 @@ class NotebookManager:
     def edit_cell(
         self,
         nb_path: Path | str,
-        cell_index: int,
+        cell_index: int | str,
         new_code: str,
         outputs: list[dict] | None = None,
+        expected_source_hash: str = "",
+        preserve_history: bool = False,
     ) -> int:
         """Replace a code cell's content and outputs. Returns the resolved cell index."""
         with self._lock(nb_path):
             nb = self.get_notebook(nb_path)
             cell_index = self._resolve_cell_index(nb, cell_index)
             cell = nb.cells[cell_index]
+            self._check_source(cell, cell_index, expected_source_hash)
             if cell.cell_type != "code":
                 # 'outputs' is only valid on code cells; writing it to a markdown
                 # cell produces a schema-invalid notebook
@@ -167,10 +195,12 @@ class NotebookManager:
                     f"Cell {cell_index} is a {cell.cell_type} cell, not a code "
                     f"cell (use edit_markdown for markdown cells)"
                 )
+            if cell.source == new_code:
+                return cell_index
+            self._archive_outputs(cell, preserve_history)
             cell.source = new_code
-            if outputs is not None:
-                cell.outputs = self._convert_outputs(outputs)
-                cell.execution_count = None
+            cell.outputs = self._convert_outputs(outputs or [])
+            cell.execution_count = None
             self.save_notebook(nb_path, nb)
             return cell_index
 
@@ -227,6 +257,8 @@ class NotebookManager:
         cell_id: str,
         outputs: list[dict],
         execution_count: int | None = None,
+        executed_source_hash: str = "",
+        provenance: dict | None = None,
     ) -> int:
         """Update the outputs of the cell with the given nbformat id.
 
@@ -242,6 +274,23 @@ class NotebookManager:
                             f"Cell {cell_id} is a {cell.cell_type} cell; "
                             f"only code cells have outputs"
                         )
+                    meta = cell.metadata.setdefault("jlab_mcp", {})
+                    if executed_source_hash and source_hash(cell.source) != executed_source_hash:
+                        if provenance:
+                            meta.setdefault("history", []).append({
+                                **provenance, "source_mismatch": True,
+                                "notebook_saved": False,
+                            })
+                            self.save_notebook(nb_path, nb)
+                        raise OutputSourceMismatch(
+                            f"Cell {cell_id} changed while executing; outputs remain in run history"
+                        )
+                    self._archive_outputs(cell, False)
+                    if provenance:
+                        meta["execution"] = {
+                            **provenance, "source_mismatch": False,
+                            "notebook_saved": True,
+                        }
                     cell.outputs = self._convert_outputs(
                         outputs, execution_count
                     )
@@ -280,6 +329,8 @@ class NotebookManager:
                 first = first[: max_first_line - 1] + "…"
             entry = {
                 "index": i,
+                "cell_id": cell["id"],
+                "source_hash": source_hash(cell.source),
                 "cell_type": cell.cell_type,
                 "first_line": first,
                 "line_count": len(lines),
@@ -360,6 +411,8 @@ class NotebookManager:
                 {
                     "index": i,
                     "id": cell["id"],
+                    "cell_id": cell["id"],
+                    "source_hash": source_hash(cell.source),
                     "cell_type": cell.cell_type,
                     "source": cell.source,
                 }
@@ -368,7 +421,17 @@ class NotebookManager:
 
     def get_notebook(self, nb_path: Path | str) -> nbformat.NotebookNode:
         """Read a notebook from disk."""
-        return nbformat.read(str(nb_path), as_version=4)
+        with self._lock(nb_path):
+            nb = nbformat.from_dict(json.loads(Path(nb_path).read_text()))
+            nb = nbformat.convert(nb, 4)
+            missing_ids = any(not c.get("id") for c in nb.cells)
+            if missing_ids:
+                self.clean_notebook(nb)
+            # The nbformat reader rejoins multiline source and output strings.
+            nb = nbformat.reads(json.dumps(nb), as_version=4)
+            if missing_ids:
+                self.save_notebook(nb_path, nb)
+            return nb
 
     def save_notebook(
         self, nb_path: Path | str, notebook: nbformat.NotebookNode
@@ -382,6 +445,8 @@ class NotebookManager:
         try:
             with os.fdopen(fd, "w") as f:
                 nbformat.write(notebook, f)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, str(nb_path))
         except BaseException:
             try:
@@ -396,30 +461,112 @@ class NotebookManager:
             if "id" not in cell or not cell["id"]:
                 cell["id"] = uuid.uuid4().hex[:8]
 
-    def delete_cell(self, nb_path: Path | str, cell_index: int) -> int:
+    def delete_cell(
+        self, nb_path: Path | str, cell_index: int | str,
+        expected_source_hash: str = "",
+    ) -> int:
         """Delete a cell by index. Returns the resolved index."""
         with self._lock(nb_path):
             nb = self.get_notebook(nb_path)
             cell_index = self._resolve_cell_index(nb, cell_index)
+            self._check_source(nb.cells[cell_index], cell_index, expected_source_hash)
             del nb.cells[cell_index]
             self.save_notebook(nb_path, nb)
             return cell_index
 
     def edit_markdown_cell(
-        self, nb_path: Path | str, cell_index: int, markdown: str
+        self, nb_path: Path | str, cell_index: int | str, markdown: str,
+        expected_source_hash: str = "",
     ) -> int:
         """Replace a markdown cell's content. Returns the resolved index."""
         with self._lock(nb_path):
             nb = self.get_notebook(nb_path)
             cell_index = self._resolve_cell_index(nb, cell_index)
+            self._check_source(nb.cells[cell_index], cell_index, expected_source_hash)
             if nb.cells[cell_index].cell_type != "markdown":
                 raise ValueError(
                     f"Cell {cell_index} is a {nb.cells[cell_index].cell_type} cell, "
                     f"not a markdown cell"
                 )
+            if nb.cells[cell_index].source == markdown:
+                return cell_index
             nb.cells[cell_index].source = markdown
             self.save_notebook(nb_path, nb)
             return cell_index
+
+    @staticmethod
+    def _check_source(cell: dict, index: int, expected: str) -> None:
+        if expected and source_hash(cell["source"]) != expected:
+            raise SourceConflict(cell, index)
+
+    @staticmethod
+    def _archive_outputs(cell: dict, preserve_history: bool) -> None:
+        meta = cell["metadata"].setdefault("jlab_mcp", {})
+        previous = meta.pop("execution", None)
+        if previous or (preserve_history and cell.get("outputs")):
+            entry = dict(previous or {})
+            entry.setdefault("source_hash", source_hash(cell["source"]))
+            if preserve_history:
+                entry.update(source=cell["source"], outputs=cell.get("outputs", []),
+                             execution_count=cell.get("execution_count"))
+            meta.setdefault("history", []).append(entry)
+
+    def get_cell(self, nb_path: Path | str, selector: int | str) -> dict:
+        with self._lock(nb_path):
+            nb = self.get_notebook(nb_path)
+            index = self._resolve_cell_index(nb, selector)
+            cell = nb.cells[index]
+            return {
+                "index": index, "cell_id": cell["id"],
+                "cell_type": cell.cell_type, "source": cell.source,
+                "source_hash": source_hash(cell.source),
+                "execution_count": cell.get("execution_count"),
+                "output_count": len(cell.get("outputs", [])),
+                "provenance": cell.metadata.get("jlab_mcp", {}),
+            }
+
+    def batch_edit(self, nb_path: Path | str, operations: list[dict]) -> list[dict]:
+        """Validate every operation in memory, then save once. Indices are sequential."""
+        with self._lock(nb_path):
+            nb = self.get_notebook(nb_path)
+            results = []
+            for operation in operations:
+                op = operation["op"]
+                if op == "insert":
+                    kind = operation.get("cell_type", "code")
+                    if kind not in ("code", "markdown"):
+                        raise ValueError("cell_type must be code or markdown")
+                    factory = new_code_cell if kind == "code" else new_markdown_cell
+                    cell = factory(source=operation["source"])
+                    index = self._insert_cell(nb, cell, operation.get("index", -1))
+                elif op in ("edit", "delete", "move"):
+                    if "cell_id" in operation and "index" in operation:
+                        raise ValueError("Specify cell_id or index, not both")
+                    selector = operation.get("cell_id", operation.get("index"))
+                    if selector is None:
+                        raise ValueError("Operation requires cell_id or index")
+                    index = self._resolve_cell_index(nb, selector)
+                    cell = nb.cells[index]
+                    self._check_source(cell, index, operation.get("expected_source_hash", ""))
+                    if op == "delete":
+                        del nb.cells[index]
+                    elif op == "move":
+                        del nb.cells[index]
+                        index = self._insert_cell(nb, cell, operation["to_index"])
+                    elif cell.source != operation["source"]:
+                        if cell.cell_type == "code":
+                            self._archive_outputs(cell, operation.get("preserve_history", False))
+                            cell.outputs = []
+                            cell.execution_count = None
+                        cell.source = operation["source"]
+                else:
+                    raise ValueError(f"Unknown edit operation: {op}")
+                results.append({"op": op, "index": index, "cell_id": cell["id"],
+                                "source_hash": source_hash(cell.source)})
+            nbformat.validate(nb)
+            if operations:
+                self.save_notebook(nb_path, nb)
+            return results
 
     def get_cell_count(self, nb_path: Path | str) -> int:
         """Get number of cells in a notebook."""
