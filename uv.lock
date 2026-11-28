@@ -982,7 +982,7 @@ wheels = [
 
 [[package]]
 name = "jlab-mcp"
-version = "1.2.0"
+version = "1.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "ipykernel" },

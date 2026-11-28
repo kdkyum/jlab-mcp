@@ -20,12 +20,23 @@ export PATH="{project_dir}/.venv/bin:$PATH"
 JUPYTER_PORT={port}
 export JUPYTER_TOKEN="{token}"
 
+# Scratch directory the login node (MCP server) and this node both see.
+# Kernels and start_job jobs inherit the variable. Whether this node really
+# sees the directory is reported back through the connection file.
+export JLAB_MCP_SHARED_DIR="{shared_dir}"
+if [ -d "$JLAB_MCP_SHARED_DIR" ] && [ -w "$JLAB_MCP_SHARED_DIR" ]; then
+    SHARED_DIR_OK=yes
+else
+    SHARED_DIR_OK=no
+fi
+
 # Write connection info with restricted permissions
 CONNECTION_FILE="{connection_file}"
 umask 077
 echo "HOSTNAME={host_expr}" > "$CONNECTION_FILE"
 echo "PORT=$JUPYTER_PORT" >> "$CONNECTION_FILE"
 echo "TOKEN=$JUPYTER_TOKEN" >> "$CONNECTION_FILE"
+echo "SHARED_DIR_OK=$SHARED_DIR_OK" >> "$CONNECTION_FILE"
 echo "STATUS=starting" >> "$CONNECTION_FILE"
 
 # Trap to mark as stopped on exit (only if the file still exists —

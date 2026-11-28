@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 from jlab_mcp import config, slurm
@@ -29,6 +30,7 @@ logger = logging.getLogger("jlab-mcp.autostart")
 VALID_MODES = ("local", "slurm")
 MODE_FILE = config.STATUS_DIR / "run-mode"
 SLURM_OPTS_FILE = config.STATUS_DIR / "slurm-options"
+AUTO_RESTART_FILE = config.STATUS_DIR / "auto-restart"
 START_LOG = config.STATUS_DIR / "start.log"
 _LOCK_FILE = config.STATUS_DIR / "lifecycle.lock"
 
@@ -52,6 +54,9 @@ _SLURM_OPT_SPECS = {
 # check below still covers the `jlab-mcp start` phase.
 _start_proc: subprocess.Popen | None = None
 _last_spawn: float = 0.0
+# The watchdog thread and a tool call can both notice an expired server at
+# the same moment; only one of them may resubmit it.
+_restart_lock = threading.Lock()
 
 # The project .venv is what runs on the compute node (SLURM template) or
 # hosts the local subprocess, so a bare project (only .mcp.json) must be
@@ -211,6 +216,94 @@ def save_slurm_options(opts: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Auto-restart after walltime expiry
+# ---------------------------------------------------------------------------
+
+def read_auto_restart() -> bool:
+    """The project's saved auto-restart choice (JLAB_MCP_AUTO_RESTART if the
+    user never chose)."""
+    try:
+        value = AUTO_RESTART_FILE.read_text().strip().lower()
+    except OSError:
+        return config.AUTO_RESTART
+    if value in ("on", "off"):
+        return value == "on"
+    return config.AUTO_RESTART
+
+
+def save_auto_restart(enabled: bool) -> None:
+    AUTO_RESTART_FILE.write_text("on\n" if enabled else "off\n")
+
+
+def job_end_time(info: dict) -> float | None:
+    """Epoch at which the server's SLURM job reaches its walltime limit, as
+    recorded in the status file when the server became ready."""
+    try:
+        return float(info["JOB_END"])
+    except (KeyError, ValueError):
+        return None
+
+
+def walltime_expired(info: dict, now: float | None = None) -> bool:
+    """True once the recorded walltime limit has passed (within a minute:
+    SLURM's own accounting and ours are not synchronized to the second)."""
+    end = job_end_time(info)
+    return end is not None and (now or time.time()) >= end - 60
+
+
+def maybe_auto_restart(info: dict) -> bool:
+    """Resubmit the server with the saved options, if the project asked for
+    that. Call only once the SLURM job in `info` is confirmed gone.
+
+    Restarts only a job that ran into its walltime limit. One that ended
+    early was cancelled or crashed, and resubmitting that blindly could loop.
+    Returns True if a start is now in flight.
+    """
+    if info.get("MODE", "slurm") != "slurm" or not read_auto_restart():
+        return False
+    if not walltime_expired(info):
+        return False
+    with _restart_lock:
+        if not start_in_flight():
+            logger.info("Server job %s hit its walltime — auto-restarting",
+                        info.get("JOB_ID", "?"))
+            spawn_start("slurm", read_slurm_options())
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Shared directory
+# ---------------------------------------------------------------------------
+
+def shared_dir_info(info: dict) -> dict:
+    """What to tell the agent about the directory both nodes can see."""
+    path = info.get("SHARED_DIR") or str(config.SHARED_DIR)
+    result = {"path": path, "env_var": "JLAB_MCP_SHARED_DIR"}
+    seen = info.get("SHARED_DIR_OK")
+    if seen == "yes":
+        result["visible_on_compute_node"] = True
+        result["note"] = (
+            "Readable and writable from both this machine and the "
+            "JupyterLab host. Put scripts, inputs and results that both "
+            "sides need here (or anywhere in the project directory) — "
+            "/tmp is node-local and is NOT shared."
+        )
+    elif seen == "no":
+        result["visible_on_compute_node"] = False
+        result["note"] = (
+            "The JupyterLab host could NOT see this directory. Set "
+            "JLAB_MCP_SHARED_DIR to a path on a filesystem both nodes "
+            "mount, then restart the server."
+        )
+    else:
+        result["note"] = (
+            "Expected to be visible from both nodes (not verified for this "
+            "server). /tmp is node-local and is NOT shared."
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Status / liveness
 # ---------------------------------------------------------------------------
 
@@ -318,7 +411,7 @@ def spawn_start(mode: str, slurm_opts: dict | None = None) -> None:
 # Monitoring
 # ---------------------------------------------------------------------------
 
-def poll_until_ready(timeout: float = 600) -> dict:
+def poll_until_ready(timeout: float = 600, progress: dict | None = None) -> dict:
     """Poll the status file until the server is ready, errored, or timeout.
 
     Blocking — run it via asyncio.to_thread/_run_with_progress. While a
@@ -327,12 +420,27 @@ def poll_until_ready(timeout: float = 600) -> dict:
     CLI gave up its queue wait (QUEUE_TIMEOUT) while the SLURM job is
     still queued, the wait is resumed automatically — `jlab-mcp start` on
     a pending job resumes, never resubmits.
+
+    progress["message"] is kept current (startup state; for a queued SLURM
+    job the pending reason and the scheduler's start estimate) so the
+    caller's keepalive notifications say what is being waited for.
     """
     deadline = time.time() + timeout
     state: str | None = None
     info: dict = {}
+    queue: dict | None = None
+    queue_checked = 0.0
     while True:
         state, info = read_status()
+        if state == "pending" and info.get("JOB_ID") and shutil.which("squeue"):
+            if time.time() - queue_checked >= 30:
+                queue = slurm.get_queue_info(info["JOB_ID"])
+                queue_checked = time.time()
+        if progress is not None:
+            if state == "pending" and info.get("JOB_ID"):
+                progress["message"] = slurm.describe_queue(info["JOB_ID"], queue)
+            else:
+                progress["message"] = f"server state: {state or 'bootstrapping'}"
         if state == "ready":
             hostname = info.get("HOSTNAME", "")
             port = info.get("PORT", "")
@@ -359,6 +467,9 @@ def poll_until_ready(timeout: float = 600) -> dict:
                                 result["walltime"] = walltime
                     if info.get("PID"):
                         result["pid"] = info["PID"]
+                    result["shared_dir"] = shared_dir_info(info)
+                    if result["mode"] == "slurm":
+                        result["auto_restart"] = read_auto_restart()
                     return result
         elif state in ("error", "terminated") and not start_in_flight():
             return {
@@ -388,11 +499,15 @@ def poll_until_ready(timeout: float = 600) -> dict:
         "log_tail": tail_log(),
     }
     if state == "pending":
+        job_id = info.get("JOB_ID", "?")
+        if queue:
+            result["queue"] = queue
         result["message"] = (
-            f"SLURM job {info.get('JOB_ID', '?')} is still waiting in the "
+            f"{slurm.describe_queue(job_id, queue)} — still waiting in the "
             "queue (this can take a while on busy partitions). Tell the "
-            "user, then call wait_for_server again to keep waiting — the "
-            "job stays queued either way."
+            "user (including the reason and start estimate, if any), then "
+            "call wait_for_server again to keep waiting — the job stays "
+            "queued either way."
         )
     else:
         result["message"] = (

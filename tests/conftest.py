@@ -68,6 +68,10 @@ def isolated_jupyter(tmp_path_factory):
                     )
                 time.sleep(0.1)
             patch.setattr(config, "NOTEBOOK_DIR", notebooks)
+            # Jobs and shared files of the disposable server stay in its root
+            patch.setattr(config, "_WORK_DIR", root / ".jlab-mcp")
+            patch.setattr(config, "SHARED_DIR", root / ".jlab-mcp" / "shared")
+            patch.setattr(config, "JOBS_DIR", root / ".jlab-mcp" / "jobs")
             patch.setattr(server, "_STATUS_FILE", status_path)
             patch.setattr(server, "sessions", {})
             patch.setattr(server, "_runs", manager)
@@ -92,6 +96,17 @@ def isolated_jupyter(tmp_path_factory):
                     worker.join(5)
                 manager.store.close()
                 patch.undo()
+
+
+@pytest.fixture(autouse=True)
+def no_real_server_status(request, tmp_path, monkeypatch):
+    """Unit tests must not read this project's real server status: a live
+    server near its walltime limit would add warnings to tool results."""
+    if request.module.__name__ in ("tests.test_tools", "tests.test_live_runs"):
+        return
+    from jlab_mcp import server
+
+    monkeypatch.setattr(server, "_STATUS_FILE", tmp_path / "no-server-status")
 
 
 @pytest.fixture(autouse=True)

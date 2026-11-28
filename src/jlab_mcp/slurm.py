@@ -17,6 +17,20 @@ class SlurmCommandError(RuntimeError):
     """A SLURM command (squeue/scancel) itself failed — job state unknown."""
 
 
+# States squeue can still report for a few minutes (MinJobAge) after a job
+# has ended. A job in one of these is as gone as one squeue no longer lists.
+TERMINAL_STATES = frozenset({
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
+    "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
+})
+
+
+def job_ended(state: str) -> bool:
+    """True if a get_job_state() result means the job no longer exists."""
+    # squeue prints e.g. "CANCELLED by 1234" for some terminal states
+    return state == "" or state.split()[0] in TERMINAL_STATES
+
+
 def random_port() -> int:
     return random.randint(*config.PORT_RANGE)
 
@@ -72,6 +86,7 @@ def render_slurm_script(
         mem=config.SLURM_MEM,
         time=config.SLURM_TIME,
         module_commands=_build_module_commands(config.SLURM_MODULES),
+        shared_dir=str(config.SHARED_DIR),
         bind_ip=bind_ip,
         host_expr=_advertised_host_expr(bind_ip),
     )
@@ -185,6 +200,8 @@ def wait_for_job_running(job_id: str, timeout: int = 120) -> str:
         state, node = parse_squeue_output(stdout)
         if state == "RUNNING" and node:
             return node
+        if job_ended(state):
+            raise RuntimeError(f"Job {job_id} ended without running ({state})")
         time.sleep(3)
     raise TimeoutError(f"Job {job_id} did not start within {timeout}s")
 
@@ -310,6 +327,75 @@ def get_job_walltime(job_id: str) -> tuple[str, str] | None:
     return parts[0].strip(), parts[1].strip()
 
 
+def format_duration(seconds: float) -> str:
+    """Seconds as a SLURM-style duration ('1-02:03:04', '2:03:04', '3:04')."""
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days}-{hours:02d}:{minutes:02d}:{secs:02d}"
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def walltime_warning(job_id: str, remaining: str) -> str:
+    """The save-your-work text shown once remaining walltime runs low."""
+    return (
+        f"SLURM job {job_id} has only {remaining} of walltime left. "
+        "When it expires, JupyterLab dies: ALL kernel state is lost and "
+        "start_job jobs still running are killed. Save important results "
+        "to disk now. Notebooks, job logs and files on disk survive; "
+        "start_server launches a new server afterwards."
+    )
+
+
+def get_queue_info(job_id: str) -> dict | None:
+    """Why a job is (still) queued and when SLURM expects to start it.
+
+    Returns {state, reason?, estimated_start?} or None if the job is not in
+    the queue or squeue failed. estimated_start is only present once the
+    backfill scheduler has planned the job. Best effort — never raises.
+    """
+    try:
+        result = subprocess.run(
+            ["squeue", "-h", "-j", job_id, "-o", "%T|%r|%S"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    parts = [p.strip() for p in result.stdout.strip().splitlines()[0].split("|")]
+    if len(parts) != 3:
+        return None
+    state, reason, start = parts
+    info = {"state": state}
+    if reason and reason != "None":
+        info["reason"] = reason
+    if state == "PENDING" and start and start not in ("N/A", "Unknown"):
+        info["estimated_start"] = start
+    return info
+
+
+def describe_queue(job_id: str, queue: dict | None) -> str:
+    """One line for progress messages: 'SLURM job 1 PENDING (reason: ...)'."""
+    if not queue:
+        return f"SLURM job {job_id}: queue state unavailable"
+    details = []
+    if queue.get("reason"):
+        details.append(f"reason: {queue['reason']}")
+    if queue.get("estimated_start"):
+        details.append(f"estimated start: {queue['estimated_start']}")
+    elif queue["state"] == "PENDING":
+        details.append("no start estimate from the scheduler yet")
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"SLURM job {job_id} {queue['state']}{suffix}"
+
+
 def walltime_info(job_id: str) -> dict | None:
     """Remaining-walltime info dict for a job, or None if unavailable.
 
@@ -327,24 +413,19 @@ def walltime_info(job_id: str) -> dict | None:
     if remaining_s is not None:
         result["remaining_seconds"] = remaining_s
         if remaining_s < config.WALLTIME_WARN_SECONDS:
-            result["warning"] = (
-                f"SLURM job {job_id} has only {remaining} of walltime left. "
-                "When it expires, JupyterLab dies and ALL kernel state is "
-                "lost. Save important results to disk now; afterwards a new "
-                "server can be started with start_server (saved notebooks "
-                "survive, in-memory state does not)."
-            )
+            result["warning"] = walltime_warning(job_id, remaining)
     return result
 
 
 def is_job_alive(job_id: str) -> bool:
     """Check if job is in any active SLURM state (PENDING, RUNNING, etc.).
 
-    On squeue failure the state is unknown — report True (assume alive)
-    so callers resume waiting rather than submitting a duplicate job.
+    A terminal state squeue still lists (TIMEOUT, CANCELLED, ...) is not
+    alive. On squeue failure the state is unknown — report True (assume
+    alive) so callers resume waiting rather than submitting a duplicate job.
     """
     try:
-        return get_job_state(job_id) != ""
+        return not job_ended(get_job_state(job_id))
     except SlurmCommandError as e:
         logger.warning("squeue unavailable, assuming job %s alive: %s", job_id, e)
         return True

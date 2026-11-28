@@ -60,16 +60,42 @@ def main():
             _cmd_wait()
         elif cmd == "status":
             _cmd_status()
+        elif cmd == "job":
+            _cmd_job(args[1:])
+        elif cmd == "run":
+            _cmd_run(args[1:])
         else:
             print(f"Unknown command: {cmd}", file=sys.stderr)
-            print("Usage: jlab-mcp [start|stop|wait|status] [--debug]", file=sys.stderr)
+            print(_USAGE, file=sys.stderr)
             sys.exit(1)
         return
 
     # Default: run MCP server (stdio transport)
-    from jlab_mcp.server import mcp
+    from jlab_mcp.server import mcp, start_walltime_watchdog
 
+    start_walltime_watchdog()
     mcp.run(transport="stdio")
+
+
+_USAGE = """\
+Usage: jlab-mcp [start [TIME]|stop|wait|status] [--debug]
+       jlab-mcp job list
+       jlab-mcp job status|tail|wait|cancel JOB [--timeout SECONDS] [-n LINES]
+       jlab-mcp run wait RUN_ID [--timeout SECONDS] [--store DIR]
+       jlab-mcp                      (no arguments: MCP server on stdio)"""
+
+
+def _pop_option(args: list[str], flag: str, default: str | None = None) -> str | None:
+    """Remove `flag VALUE` from args and return VALUE (default if absent)."""
+    if flag not in args:
+        return default
+    index = args.index(flag)
+    if index + 1 >= len(args):
+        print(f"{flag} needs a value", file=sys.stderr)
+        sys.exit(2)
+    value = args[index + 1]
+    del args[index:index + 2]
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +147,16 @@ def _read_status():
 # CLI commands
 # ---------------------------------------------------------------------------
 
+def _ensure_work_dirs() -> None:
+    """Create the shared/jobs directories before the server starts, so the
+    compute node can confirm it sees them. Failure is not fatal — the
+    server still starts, and reports the shared directory as not visible."""
+    try:
+        config.ensure_work_dirs()
+    except OSError as e:
+        print(f"Warning: could not create {config.SHARED_DIR}: {e}", file=sys.stderr)
+
+
 def _cmd_start(time_limit: str | None = None, debug: bool = False):
     """Start JupyterLab — dispatches to SLURM or local mode.
 
@@ -129,6 +165,7 @@ def _cmd_start(time_limit: str | None = None, debug: bool = False):
     and holding the lock there would make `jlab-mcp stop` from another
     terminal impossible.
     """
+    _ensure_work_dirs()
     if config.RUN_MODE == "local":
         _cmd_start_local(debug=debug)
     else:
@@ -250,6 +287,7 @@ def _wait_for_slurm_server(
         is_job_running,
         wait_for_connection_file,
         wait_for_job_running,
+        walltime_info,
     )
 
     log = logging.getLogger("jlab-mcp")
@@ -333,13 +371,33 @@ def _wait_for_slurm_server(
                 f"JupyterLab not responding at {client.base_url}",
             )
 
-        _write_status("ready", job_id=job_id, hostname=host, port=p, token=tok)
+        ready = {"job_id": job_id, "hostname": host, "port": p, "token": tok,
+                 "shared_dir": str(config.SHARED_DIR)}
+        if conn_info.get("SHARED_DIR_OK") in ("yes", "no"):
+            ready["shared_dir_ok"] = conn_info["SHARED_DIR_OK"]
+        # Record when the walltime limit hits, so the MCP server can warn
+        # ahead of it (and tell a walltime kill from a crash afterwards)
+        # without asking squeue on every tool call.
+        walltime = walltime_info(job_id)
+        if walltime and "remaining_seconds" in walltime:
+            ready["job_end"] = str(int(time.time() + walltime["remaining_seconds"]))
+        _write_status("ready", **ready)
         # The connection file has served its purpose (the token now lives in
         # the 0600 status file) — don't leave token-bearing files behind
         cleanup_connection_file(conn_file)
         if debug:
             log.debug("Status file written: state=ready host=%s port=%s", host, p)
         print(f"JupyterLab ready at {client.base_url}", flush=True)
+        if walltime:
+            print(f"Walltime: {walltime['remaining']} remaining "
+                  f"(limit {walltime['limit']})", flush=True)
+        if ready.get("shared_dir_ok") == "no":
+            print(f"Warning: {host} cannot see {config.SHARED_DIR} — set "
+                  "JLAB_MCP_SHARED_DIR to a filesystem both nodes mount.",
+                  flush=True)
+        else:
+            print(f"Shared directory (login + compute node): {config.SHARED_DIR}",
+                  flush=True)
     finally:
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
@@ -424,6 +482,7 @@ def _cmd_start_local(debug: bool = False):
         _write_status(
             "ready", mode="local", pid=str(proc.pid),
             hostname=hostname, port=str(port), token=token,
+            shared_dir=str(config.SHARED_DIR), shared_dir_ok="yes",
         )
         if debug:
             log.debug("Status file written: state=ready pid=%d host=%s port=%s", proc.pid, hostname, port)
@@ -515,6 +574,7 @@ def _cmd_wait():
             elif state == "pending":
                 job_id = info.get("JOB_ID", "?")
                 print(f"  Job {job_id} submitted, waiting in queue...", flush=True)
+                _print_queue_info(job_id)
             elif state == "starting":
                 hostname = info.get("HOSTNAME", "?")
                 print(f"  Running on {hostname}, JupyterLab starting...", flush=True)
@@ -534,6 +594,147 @@ def _cmd_wait():
 
     print("Timeout waiting for server.", file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def _print_queue_info(job_id: str) -> None:
+    """Print why a queued job is waiting and SLURM's start estimate."""
+    import shutil
+
+    from jlab_mcp.slurm import describe_queue, get_queue_info
+
+    if job_id and job_id != "?" and shutil.which("squeue"):
+        queue = get_queue_info(job_id)
+        if queue:
+            print(f"  {describe_queue(job_id, queue)}", flush=True)
+
+
+def _cmd_job(args: list[str]) -> None:
+    """`jlab-mcp job ...` — inspect, follow and cancel start_job jobs.
+
+    `job wait` is the completion signal for scripts and background shells:
+    it blocks until the job ends, prints the result, and exits 0 only if
+    the job succeeded.
+    """
+    from jlab_mcp import jobs
+
+    if not args:
+        print(_USAGE, file=sys.stderr)
+        sys.exit(2)
+    action, rest = args[0], args[1:]
+    timeout = float(_pop_option(rest, "--timeout", "0") or 0)
+    lines = int(_pop_option(rest, "-n", "20") or 20)
+
+    if action == "list":
+        found = jobs.list_jobs(limit=50)
+        if not found:
+            print(f"No jobs in {config.JOBS_DIR}")
+        for job in found:
+            code = "" if job["exit_code"] is None else f"exit {job['exit_code']}"
+            label = f" [{job['name']}]" if job["name"] else ""
+            print(f"{job['job_id']}  {job['state']:13s} {code:9s} "
+                  f"{job['created_at']}{label}  {job['command'][:60]}")
+        return
+
+    if action not in ("status", "tail", "wait", "cancel") or len(rest) != 1:
+        print(_USAGE, file=sys.stderr)
+        sys.exit(2)
+    try:
+        job = str(jobs.job_dir(rest[0]))
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    if action == "tail":
+        print(jobs.read_log(job, lines, max_chars=0)["text"])
+        return
+    if action == "cancel":
+        state, info = _read_status()
+        if state != "ready":
+            print("No running JupyterLab server to cancel the job on.", file=sys.stderr)
+            sys.exit(1)
+        from jlab_mcp.jupyter_client import JupyterLabClient
+
+        client = JupyterLabClient(info["HOSTNAME"], int(info["PORT"]), info["TOKEN"])
+        result = jobs.cancel(client, job)
+    elif action == "wait":
+        # No timeout by default: this runs unattended in a background shell
+        result = jobs.wait(job, timeout or float("inf"), tail_lines=lines)
+    else:
+        result = jobs.status(job, lines)
+
+    code = "" if result["exit_code"] is None else f" (exit {result['exit_code']})"
+    elapsed = result["elapsed_seconds"]
+    took = f" after {elapsed}s" if elapsed is not None else ""
+    print(f"{result['job_id']} {result['state']}{code}{took}")
+    print(f"command: {result['command']}")
+    print(f"log:     {result['log_file']}")
+    if result.get("message"):
+        print(result["message"])
+    if result.get("log_tail"):
+        print(f"--- last {lines} lines ---")
+        print(result["log_tail"])
+    if action != "wait":
+        return
+    if result.get("timed_out"):
+        sys.exit(124)
+    if result["state"] == "completed":
+        sys.exit(0)
+    if result["state"] == "failed":
+        sys.exit(min(max(result["exit_code"] or 1, 1), 255))
+    sys.exit(130 if result["state"] == "cancelled" else 3)
+
+
+def _cmd_run(args: list[str]) -> None:
+    """`jlab-mcp run wait RUN_ID` — block until a start_run run ends.
+
+    Reads the durable run store only. The run keeps executing in the MCP
+    server process; this never touches it.
+    """
+    from pathlib import Path
+
+    from jlab_mcp.runs import RunManager
+
+    timeout = float(_pop_option(args, "--timeout", "0") or 0)
+    store = _pop_option(args, "--store", str(config.STATUS_DIR / "runs"))
+    if len(args) != 2 or args[0] != "wait":
+        print(_USAGE, file=sys.stderr)
+        sys.exit(2)
+    run_id = args[1]
+    if not (Path(store) / "runs.sqlite3").exists():
+        print(f"Error: no run store at {store}", file=sys.stderr)
+        sys.exit(2)
+
+    manager = RunManager(Path(store))
+    owner_file = manager.store.directory / f"{manager.store.owner}.owner"
+    deadline = time.monotonic() + timeout if timeout else None
+    try:
+        while True:
+            try:
+                status = manager.status(run_id)
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(2)
+            active = status["state"] in ("queued", "running", "cancelling")
+            if not active or (deadline and time.monotonic() >= deadline):
+                break
+            time.sleep(1)
+    finally:
+        # This process only ever read: don't leave its owner lock file behind
+        manager.store.close()
+        owner_file.unlink(missing_ok=True)
+
+    print(f"{run_id} {status['state']}: {status['completed_code_cells']}/"
+          f"{status['total_code_cells']} cells completed "
+          f"in {status['elapsed_seconds']}s")
+    print(f"notebook: {status['notebook_path']}")
+    for error in status["errors"]:
+        print(f"error: {error['ename']}: {error['evalue']}")
+    if status["latest_output"]:
+        print("--- latest output ---")
+        print(status["latest_output"])
+    if active:
+        sys.exit(124)
+    sys.exit(0 if status["state"] == "completed" else 1)
 
 
 def _cmd_status():
@@ -557,9 +758,23 @@ def _cmd_status():
         print(f"Port:     {info['PORT']}")
     if "TOKEN" in info:
         print(f"Token:    {info['TOKEN']}")
+    if "SHARED_DIR" in info:
+        seen = {"yes": "", "no": "  (NOT visible on the compute node)"}.get(
+            info.get("SHARED_DIR_OK", ""), "  (not verified)")
+        print(f"Shared:   {info['SHARED_DIR']}{seen}")
 
+    if state == "pending":
+        _print_queue_info(info.get("JOB_ID", ""))
     if state != "ready":
         return
+
+    if mode == "slurm" and info.get("JOB_ID"):
+        from jlab_mcp.slurm import walltime_info
+
+        walltime = walltime_info(info["JOB_ID"])
+        if walltime:
+            print(f"Walltime: {walltime['remaining']} remaining "
+                  f"(limit {walltime['limit']})")
 
     # Check if the underlying process/job is alive
     if mode == "local":

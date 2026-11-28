@@ -3,7 +3,9 @@ import base64
 import json
 import logging
 import re
+import shlex
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -13,7 +15,7 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
-from jlab_mcp import autostart, config, slurm
+from jlab_mcp import autostart, config, jobs, slurm
 from jlab_mcp.image_utils import resize_image_if_needed
 from jlab_mcp.jupyter_client import JupyterLabClient
 from jlab_mcp.notebook import NotebookManager, SourceConflict
@@ -22,7 +24,37 @@ from jlab_mcp.runs import RunManager, request_fingerprint, server_key
 
 logger = logging.getLogger("jlab-mcp")
 
-mcp = MCPServer("jlab-mcp")
+_INSTRUCTIONS = """\
+jlab-mcp runs Python and shell work on a JupyterLab server: a SLURM compute \
+node, or this machine in local mode.
+
+Choose the tool by how long the work has to live:
+- execute_scratch: a one-off check on a throwaway kernel. Nothing survives \
+the call: the kernel and every process it started are killed when it returns.
+- Notebook sessions (start_new_notebook, execute_code, run_cells): stateful \
+work recorded in an .ipynb. start_run runs cells in the background.
+- start_job: a shell command or a script file (path + args + cwd) that must \
+outlive kernels, e.g. training or batch analysis. It returns a job_id at \
+once; get_job_status and get_job_output read its log, cancel_job stops it. \
+Use this instead of setsid/nohup plus a hand-written log-polling loop.
+
+Learning that background work finished: start_job and start_run return a \
+notify_command. Run it in a background shell: it exits when the work ends \
+and prints the result, so the client is notified without polling. \
+wait_for_job and wait_for_run do the same as blocking tool calls.
+
+Files: the MCP server and JupyterLab may be on different machines, and /tmp \
+is node-local. Use the shared_dir reported by wait_for_server and ping \
+(exported to kernels and jobs as $JLAB_MCP_SHARED_DIR), or the project \
+directory, for anything both sides must see.
+
+Walltime: in SLURM mode the server dies at its walltime limit, taking all \
+kernel state and running jobs with it. Tool results carry a walltime_warning \
+once little time is left, and ping always reports the remaining time. \
+start_server(auto_restart=true) resubmits a server that ran into the limit.
+"""
+
+mcp = MCPServer("jlab-mcp", instructions=_INSTRUCTIONS)
 
 _STATUS_FILE = config.STATUS_FILE
 
@@ -56,6 +88,14 @@ _sessions_lock = threading.Lock()
 _notebook_start_lock = threading.RLock()
 _runs_lock = threading.Lock()
 _runs: RunManager | None = None
+# When a tool last needed the server — the walltime watchdog only resubmits
+# on its own for a session that is actually being used.
+_last_activity = time.time()
+# job_id -> (checked_at, walltime end epoch or None), for servers started by
+# a CLI that did not record JOB_END in the status file.
+_job_end_cache: dict[str, tuple[float, float | None]] = {}
+# (job_id, when the walltime warning was last attached to a tool result)
+_last_walltime_notice: tuple[str, float] = ("", 0.0)
 
 
 def _run_manager() -> RunManager:
@@ -101,11 +141,61 @@ def _connect_to_server() -> JupyterServer:
 
     client = JupyterLabClient(hostname, port, token)
     if not client.health_check():
-        raise RuntimeError(
-            "JupyterLab not responding. Call start_server to restart it."
-        )
+        raise RuntimeError(_describe_unreachable(info)["message"])
 
     return JupyterServer(job_id=job_id, client=client, hostname=hostname)
+
+
+def _describe_unreachable(info: dict) -> dict:
+    """Why a server whose status says 'ready' does not answer.
+
+    A SLURM job that left the queue is the usual cause (walltime), and the
+    one case where waiting cannot help — say so explicitly instead of a
+    bare "not responding", and resubmit if the project enabled auto-restart.
+    Returns {status, message, ...}.
+    """
+    result = {
+        "status": "unreachable",
+        "message": "JupyterLab not responding. Call start_server to restart it.",
+    }
+    job_id = info.get("JOB_ID", "")
+    if not job_id or info.get("MODE", "slurm") != "slurm":
+        return result
+    try:
+        job_state = slurm.get_job_state(job_id)
+    except Exception:
+        return result  # squeue unavailable — genuinely unknown
+    if not slurm.job_ended(job_state):
+        result["job_state"] = job_state
+        return result
+
+    timed_out = job_state.startswith("TIMEOUT") or autostart.walltime_expired(info)
+    if timed_out:
+        why = "it reached its walltime limit"
+    elif job_state:
+        why = f"it ended early ({job_state})"
+    elif autostart.job_end_time(info) is not None:
+        why = "it ended before its walltime limit (cancelled or failed)"
+    else:
+        why = "it likely hit its walltime limit"
+    message = (
+        f"SLURM job {job_id} is no longer in the queue — {why}. JupyterLab, "
+        "all kernel state, and any start_job jobs running on it are gone "
+        "(saved notebooks, job logs and files on disk survive). "
+    )
+    restarted = False
+    try:
+        restarted = autostart.maybe_auto_restart(info)
+    except Exception as exc:
+        logger.warning("Auto-restart failed: %s", exc)
+    if restarted:
+        message += (
+            "auto_restart is on: a replacement server was submitted with "
+            "the saved options. Call wait_for_server."
+        )
+    else:
+        message += "Call start_server to launch a new server."
+    return {"status": "job_ended", "message": message, "auto_restarted": restarted}
 
 
 def _get_or_start_server() -> JupyterServer:
@@ -117,7 +207,8 @@ def _get_or_start_server() -> JupyterServer:
     Network I/O happens outside _server_lock so a slow health check can't
     stall every other tool call.
     """
-    global _server
+    global _server, _last_activity
+    _last_activity = time.time()
     with _server_lock:
         srv = _server
 
@@ -335,6 +426,7 @@ async def _run_with_progress(
     *args,
     progress: int = 0,
     total: int = 0,
+    message=None,
 ):
     """Run a blocking function in a thread, sending MCP progress every 15s.
 
@@ -347,7 +439,8 @@ async def _run_with_progress(
 
     The *progress* and *total* parameters are forwarded to
     ``ctx.report_progress`` so callers can report cell-level progress
-    instead of elapsed seconds.
+    instead of elapsed seconds. *message* is an optional callable returning
+    the text to send with each notification (what is being waited for).
     """
     task = asyncio.create_task(asyncio.to_thread(fn, *args))
     start = time.time()
@@ -357,7 +450,11 @@ async def _run_with_progress(
             if done:
                 break
             report = int(time.time() - start) if total == 0 else progress
-            await ctx.report_progress(progress=report, total=total)
+            text = message() if message else None
+            if text:
+                await ctx.report_progress(progress=report, total=total, message=text)
+            else:
+                await ctx.report_progress(progress=report, total=total)
         return task.result()
     except asyncio.CancelledError:
         task.cancel()
@@ -415,6 +512,127 @@ def _slurm_walltime_info(info: dict) -> dict | None:
     return slurm.walltime_info(job_id)
 
 
+def _job_end(info: dict) -> float | None:
+    """Epoch at which the server's SLURM job hits its walltime limit.
+
+    Normally read straight from the status file. A status file without it
+    costs one squeue call per job (a failed lookup is retried after 5 min).
+    """
+    end = autostart.job_end_time(info)
+    if end is not None:
+        return end
+    job_id = info.get("JOB_ID", "")
+    cached = _job_end_cache.get(job_id)
+    if cached and (cached[1] is not None or time.time() - cached[0] < 300):
+        return cached[1]
+    walltime = _slurm_walltime_info(info)
+    if walltime and "remaining_seconds" in walltime:
+        end = time.time() + walltime["remaining_seconds"]
+    _job_end_cache[job_id] = (time.time(), end)
+    return end
+
+
+def _walltime_notice(throttle: bool = False) -> str | None:
+    """Warning text once the server's remaining walltime is short, else None.
+
+    Cheap enough to check on every execution result, so an agent learns
+    the server is about to disappear without having to ask (ping). With
+    throttle, the text is not repeated on every call: at most every 10
+    minutes, and every 2 minutes in the last 10.
+    """
+    global _last_walltime_notice
+    try:
+        info = _read_status_file()
+        job_id = info.get("JOB_ID", "")
+        if (
+            info.get("STATE") != "ready"
+            or info.get("MODE", "slurm") != "slurm"
+            or not job_id
+        ):
+            return None
+        end = _job_end(info)
+        if end is None:
+            return None
+        now = time.time()
+        remaining = end - now
+        if remaining >= config.WALLTIME_WARN_SECONDS:
+            return None
+        if throttle:
+            last_job, last_time = _last_walltime_notice
+            interval = 600 if remaining > 600 else 120
+            if last_job == job_id and now - last_time < interval:
+                return None
+            _last_walltime_notice = (job_id, now)
+        if remaining <= 0:
+            # Past the limit: results that need no server (job status, run
+            # history) still come back, and should not promise time left.
+            return (
+                f"SLURM job {job_id} has reached its walltime limit. "
+                "JupyterLab, kernel state and running start_job jobs are "
+                "gone or about to be. Call ping for the current state."
+            )
+        return slurm.walltime_warning(job_id, slurm.format_duration(remaining))
+    except Exception:
+        return None  # a warning must never break the tool it rides on
+
+
+def _with_walltime(result):
+    """Attach the walltime warning (if one is due) to a tool result."""
+    notice = _walltime_notice(throttle=True)
+    if notice:
+        if isinstance(result, dict):
+            result["walltime_warning"] = notice
+        elif isinstance(result, list):
+            result.append(f"[walltime warning] {notice}")
+    return result
+
+
+def _auto_restart_tick(now: float | None = None) -> bool:
+    """One watchdog pass: resubmit the server if it just ran into its
+    walltime limit, auto-restart is on, and the session is in use.
+
+    An idle session is left alone — its restart happens on the next tool
+    call instead (_describe_unreachable), so a forgotten session cannot
+    keep consuming allocations. Returns True if a start is in flight.
+    """
+    if not autostart.read_auto_restart():
+        return False
+    info = _read_status_file()
+    job_id = info.get("JOB_ID", "")
+    if (
+        info.get("STATE") != "ready"
+        or info.get("MODE", "slurm") != "slurm"
+        or not job_id
+    ):
+        return False
+    now = now or time.time()
+    if not autostart.walltime_expired(info, now):
+        return False
+    if now - _last_activity > config.AUTO_RESTART_IDLE_SECONDS:
+        return False
+    try:
+        if not slurm.job_ended(slurm.get_job_state(job_id)):
+            return False
+    except Exception:
+        return False
+    return autostart.maybe_auto_restart(info)
+
+
+def start_walltime_watchdog(interval: float = 60) -> threading.Thread:
+    """Run _auto_restart_tick periodically for the life of the MCP server."""
+    def loop():
+        while True:
+            time.sleep(interval)
+            try:
+                _auto_restart_tick()
+            except Exception:
+                logger.exception("Walltime watchdog pass failed")
+
+    thread = threading.Thread(target=loop, name="walltime-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 # ---------------------------------------------------------------------------
 # MCP Tools
 # ---------------------------------------------------------------------------
@@ -427,6 +645,7 @@ def start_server(
     gres: str = "",
     cpus: int = 0,
     mem_mb: int = 0,
+    auto_restart: bool | None = None,
 ) -> dict:
     """Start the JupyterLab server in the background (SLURM job or local process).
 
@@ -452,17 +671,29 @@ def start_server(
     After status="starting", immediately call wait_for_server to monitor
     startup and notify the user when the server is ready.
 
+    A SLURM server dies at its walltime limit, with all kernel state and
+    running jobs. auto_restart=true makes a server that ran into that limit
+    come back by itself with the saved options: at once while this session
+    is in use, otherwise on the next tool call that needs it. State in
+    memory is still lost — only the wait for a new job is saved. Offer it
+    to the user for long unattended work; it is off unless chosen.
+
     Args:
         mode: "slurm" or "local". Optional once a mode is saved.
         time_limit: SLURM walltime, e.g. "4:00:00" or "1-00:00:00".
         partition: SLURM partition, e.g. "gpu1".
-        gres: SLURM GPU spec, e.g. "gpu:a100:1" (or "" for none).
+        gres: SLURM GPU spec, e.g. "gpu:a100:1".
         cpus: CPUs per task, e.g. 18.
         mem_mb: Memory in MB, e.g. 125000.
+        auto_restart: Resubmit after a walltime expiry (SLURM only). Saved
+            for the project; omit to keep the current choice.
 
     Returns:
         Dict with status: "already_running" | "mode_required" | "starting".
     """
+    if auto_restart is not None:
+        autostart.save_auto_restart(auto_restart)
+
     state, info = autostart.read_status()
     if state == "ready":
         hostname = info.get("HOSTNAME", "")
@@ -476,10 +707,13 @@ def start_server(
                     "mode": info.get("MODE", "slurm"),
                     "hostname": hostname,
                     "url": f"http://{hostname}:{port}",
+                    "shared_dir": autostart.shared_dir_info(info),
                 }
                 walltime = _slurm_walltime_info(info)
                 if walltime:
                     result["walltime"] = walltime
+                if result["mode"] == "slurm":
+                    result["auto_restart"] = autostart.read_auto_restart()
                 return result
         # ready-but-unreachable: fall through, `jlab-mcp start` recovers it
 
@@ -555,6 +789,8 @@ def start_server(
         "status": "starting",
         "mode": resolved,
         "log_file": str(autostart.START_LOG),
+        **({"auto_restart": autostart.read_auto_restart()}
+           if resolved == "slurm" else {}),
         "message": (
             "JupyterLab is starting in the background"
             + (
@@ -578,9 +814,15 @@ async def wait_for_server(timeout: int = 600, *, ctx: Context) -> dict:
     queued, the wait is resumed automatically.
 
     When it returns status="ready", tell the user the server is up
-    (hostname/url) and continue with the pending work. On "timeout" with
-    a still-queued SLURM job, inform the user and call wait_for_server
-    again to keep waiting — the job stays queued either way.
+    (hostname/url) and continue with the pending work. The result names
+    shared_dir: the directory both this machine and the JupyterLab host
+    can see ($JLAB_MCP_SHARED_DIR in kernels and jobs). Keep scripts and
+    results that both sides need there, not in /tmp, which is node-local.
+
+    On "timeout" with a still-queued SLURM job, the result's queue field
+    gives the pending reason and, once the scheduler has planned the job,
+    its estimated start time. Pass those on to the user and call
+    wait_for_server again to keep waiting — the job stays queued either way.
 
     Args:
         timeout: Max seconds to wait (default 600, capped at 3600).
@@ -588,9 +830,13 @@ async def wait_for_server(timeout: int = 600, *, ctx: Context) -> dict:
     Returns:
         Dict with status: "ready" | "error" | "timeout" (+ details).
     """
+    global _last_activity
+    _last_activity = time.time()
     timeout = max(10, min(int(timeout), 3600))
+    progress: dict = {}
     return await _run_with_progress(
-        ctx, autostart.poll_until_ready, float(timeout)
+        ctx, autostart.poll_until_ready, float(timeout), progress,
+        message=lambda: progress.get("message"),
     )
 
 
@@ -865,6 +1111,10 @@ def start_run(
     timeout is a per-cell monitoring limit; 0 is unlimited. On timeout the run
     becomes unknown, code may still run, and the kernel remains reserved.
     Use get_run_status/get_run_output to query and cancel_run to interrupt.
+    To learn when it finishes without polling, run the returned
+    notify_command in a background shell (it exits when the run ends), or
+    call wait_for_run. The run lives in a notebook kernel; for a shell
+    command or script that needs no notebook, use start_job.
     """
     if timeout < 0:
         raise ValueError("timeout must be nonnegative")
@@ -882,7 +1132,50 @@ def start_run(
         return manager.status(existing["run_id"])
     session = _get_session(session_id)
     cells = _select_run_cells(session, start_index, end_index, cell_ids)
-    return manager.start(session, cells, request_id, fingerprint, stop_on_error, timeout)
+    response = manager.start(session, cells, request_id, fingerprint, stop_on_error, timeout)
+    if response.get("run_id") and response["state"] in _RUN_ACTIVE_STATES:
+        response["notify_command"] = _run_notify_command(response["run_id"])
+    return _with_walltime(response)
+
+
+_RUN_ACTIVE_STATES = ("queued", "running", "cancelling")
+
+
+def _run_notify_command(run_id: str) -> str:
+    """Shell command that blocks until a run ends (for a background shell)."""
+    return (
+        f"cd {shlex.quote(str(config.PROJECT_DIR))} && "
+        f"{shlex.quote(sys.executable)} -m jlab_mcp run wait {run_id} "
+        f"--store {shlex.quote(str(_run_manager().store.directory))}"
+    )
+
+
+@mcp.tool(structured_output=True)
+async def wait_for_run(run_id: str, timeout: int = 600, *, ctx: Context) -> dict[str, Any]:
+    """Block until a background run finishes, then return its status.
+
+    The completion signal for start_run: one call instead of polling
+    get_run_status. Sends progress keepalives while waiting. Purely a read —
+    a timeout or a cancelled wait leaves the run untouched (timed_out=true
+    means it is still going; call again). timeout is capped at 86400.
+    """
+    deadline = time.monotonic() + max(1, min(int(timeout), 86400))
+    last_progress = time.monotonic()
+    while True:
+        status = await asyncio.to_thread(_run_manager().status, run_id)
+        timed_out = time.monotonic() >= deadline
+        if status["state"] not in _RUN_ACTIVE_STATES or timed_out:
+            status["timed_out"] = status["state"] in _RUN_ACTIVE_STATES
+            return _with_walltime(status)
+        if time.monotonic() - last_progress >= 15:
+            await ctx.report_progress(
+                progress=status["completed_code_cells"],
+                total=status["total_code_cells"],
+                message=f"{run_id} {status['state']}: "
+                        f"{status['latest_output'][-200:]}",
+            )
+            last_progress = time.monotonic()
+        await asyncio.sleep(0.5)
 
 
 @mcp.tool(structured_output=True)
@@ -893,8 +1186,9 @@ def get_run_status(run_id: str, include_cells: bool = False) -> dict[str, Any]:
     capture/save status, and errors. A cancelled or timed-out status request has
     no effect on the run. include_cells adds per-cell hashes and timestamps.
     A lost MCP monitor reports unknown; it never silently reruns a request.
+    Use wait_for_run to block until the run ends instead of polling.
     """
-    return _run_manager().status(run_id, include_cells)
+    return _with_walltime(_run_manager().status(run_id, include_cells))
 
 
 @mcp.tool(structured_output=True)
@@ -1032,7 +1326,9 @@ async def execute_code(
     if response["state"] in ("busy", "conflict"):
         return [json.dumps(response)]
     await _wait_for_run(response["run_id"], ctx)
-    return await asyncio.to_thread(get_run_output, response["run_id"], include_images=True)
+    return _with_walltime(
+        await asyncio.to_thread(get_run_output, response["run_id"], include_images=True)
+    )
 
 
 @mcp.tool(structured_output=False)
@@ -1053,7 +1349,9 @@ async def run_cell(
     if response["state"] in ("busy", "conflict"):
         return [json.dumps(response)]
     await _wait_for_run(response["run_id"], ctx)
-    return await asyncio.to_thread(get_run_output, response["run_id"], cell["cell_id"], True)
+    return _with_walltime(
+        await asyncio.to_thread(get_run_output, response["run_id"], cell["cell_id"], True)
+    )
 
 
 @mcp.tool()
@@ -1082,7 +1380,7 @@ async def run_cells(
     summary = f"{good} cell(s) ran ok, {len(entries) - good} errored"
     if entries and len(entries) < result["total_code_cells"]:
         summary += f"; stopped at cell {entries[-1]['index']}"
-    return {**result, "summary": summary, "cells": entries}
+    return _with_walltime({**result, "summary": summary, "cells": entries})
 
 
 @mcp.tool()
@@ -1138,12 +1436,17 @@ async def ping() -> dict:
     Lightweight health check — no kernel needed. Use this to verify
     the connection before starting a session. In SLURM mode the result
     includes the job's remaining walltime (and a warning when it is
-    almost exhausted — save results before the job dies).
+    almost exhausted — save results before the job dies); while the job
+    is still queued it includes the pending reason and start estimate.
+    If the job has ended, status is "job_ended" and the message says why.
 
     Returns:
-        Dict with status, hostname, url, walltime, kernels (mapped to
-        their notebooks), active sessions count.
+        Dict with status, hostname, url, walltime, shared_dir (the
+        directory both nodes can see), kernels (mapped to their
+        notebooks), active sessions count.
     """
+    global _last_activity
+    _last_activity = time.time()
     info = _read_status_file()
     state = info.get("STATE")
 
@@ -1153,13 +1456,22 @@ async def ping() -> dict:
             "message": "No JupyterLab server. Call start_server to launch one.",
         }
     if state != "ready":
-        return {
+        result = {
             "status": state,
             "message": (
                 f"Server not ready (state={state}). "
                 "Call wait_for_server to monitor startup."
             ),
         }
+        if state == "pending" and info.get("JOB_ID") and shutil.which("squeue"):
+            queue = await asyncio.to_thread(slurm.get_queue_info, info["JOB_ID"])
+            if queue:
+                result["queue"] = queue
+                result["message"] = (
+                    f"{slurm.describe_queue(info['JOB_ID'], queue)}. "
+                    "Call wait_for_server to monitor startup."
+                )
+        return result
 
     hostname = info.get("HOSTNAME", "")
     port = info.get("PORT", "")
@@ -1196,28 +1508,16 @@ async def ping() -> dict:
 
     if walltime:
         result["walltime"] = walltime
+    if info.get("MODE", "slurm") == "slurm":
+        result["auto_restart"] = autostart.read_auto_restart()
 
-    if not healthy and info.get("MODE", "slurm") == "slurm" and info.get("JOB_ID"):
+    if not healthy:
         # "Unreachable" alone is useless after a walltime kill — say whether
         # the job itself is gone so the agent knows kernel state is lost.
-        try:
-            job_state = await asyncio.to_thread(
-                slurm.get_job_state, info["JOB_ID"]
-            )
-        except Exception:
-            job_state = None  # squeue unavailable — genuinely unknown
-        if job_state == "":
-            result["status"] = "job_ended"
-            result["message"] = (
-                f"SLURM job {info['JOB_ID']} is no longer in the queue — it "
-                "likely hit its walltime limit. JupyterLab and all kernel "
-                "state are gone (saved notebooks survive). Call start_server "
-                "to launch a new server."
-            )
-        elif job_state:
-            result["job_state"] = job_state
+        result.update(await asyncio.to_thread(_describe_unreachable, info))
 
     if healthy:
+        result["shared_dir"] = autostart.shared_dir_info(info)
         try:
             kernels = await asyncio.to_thread(client.list_kernels)
             kernel_infos = []
@@ -1345,6 +1645,13 @@ async def execute_scratch(code: str, ctx: Context) -> list:
     Starts a throwaway kernel, runs the code, and shuts it down immediately.
     The code is NOT saved to any notebook and does not affect session state.
 
+    Nothing outlives the call: when it returns, the kernel is killed along
+    with every process it started. For work that must keep running — or to
+    run a script file instead of a code string — use start_job, which gives
+    a job ID, a log to tail and a completion signal. The kernel runs on the
+    JupyterLab host: this machine's /tmp is not visible there; use the
+    shared directory ($JLAB_MCP_SHARED_DIR) or the project directory.
+
     Args:
         code: Python code to execute.
 
@@ -1358,12 +1665,208 @@ async def execute_scratch(code: str, ctx: Context) -> list:
         result = await _execute_with_cancellation(
             ctx, server.client, kernel_id, code
         )
-        return _format_outputs(result["outputs"])
+        return _with_walltime(_format_outputs(result["outputs"]))
     finally:
         # Runs in a daemon thread: must not block the loop, and must work
         # even when this coroutine is being cancelled (awaiting in a
         # finally during cancellation would raise immediately)
         _shutdown_kernel_in_background(server.client, kernel_id)
+
+
+# ---------------------------------------------------------------------------
+# Detached jobs (outlive kernels; see jobs.py)
+# ---------------------------------------------------------------------------
+
+async def _wait_for_job(job_id: str, timeout: float, ctx: Context) -> dict:
+    """Poll a job's files until it ends or timeout, with progress keepalives.
+
+    Read-only: being cancelled here just stops the waiting.
+    """
+    deadline = time.monotonic() + timeout
+    last_progress = time.monotonic()
+    while True:
+        status = await asyncio.to_thread(jobs.status, job_id, 0)
+        timed_out = time.monotonic() >= deadline
+        if status["state"] not in jobs.ACTIVE_STATES or timed_out:
+            result = await asyncio.to_thread(jobs.status, job_id)
+            result["timed_out"] = result["state"] in jobs.ACTIVE_STATES
+            return result
+        if time.monotonic() - last_progress >= 15:
+            last = (await asyncio.to_thread(jobs.read_log, job_id, 1, -1, 200))["text"]
+            elapsed = int(status["elapsed_seconds"] or 0)
+            await ctx.report_progress(
+                progress=elapsed, total=0,
+                message=f"{job_id} {status['state']} {elapsed}s"
+                        + (f": {last}" if last else ""),
+            )
+            last_progress = time.monotonic()
+        await asyncio.sleep(1)
+
+
+def _job_result(status: dict) -> dict:
+    """Decorate a job status for the agent: how to be notified, walltime."""
+    if status["state"] in jobs.ACTIVE_STATES:
+        status["notify_command"] = jobs.notify_command(status["job_id"])
+    return _with_walltime(status)
+
+
+@mcp.tool(structured_output=True)
+async def start_job(
+    command: str = "",
+    script_path: str = "",
+    args: list[str] | None = None,
+    cwd: str = "",
+    env: dict[str, str] | None = None,
+    name: str = "",
+    wait: int = 0,
+    *,
+    ctx: Context,
+) -> dict[str, Any]:
+    """Run a shell command or a script file as a detached job on the JupyterLab host.
+
+    For work that must outlive the call: training, batch analysis, anything
+    long. The job runs in its own process session — no kernel owns it, so
+    execute_scratch returning or a session shutting down does not stop it.
+    It ends when it finishes, when cancel_job is called, or when the
+    JupyterLab server itself ends (SLURM walltime). stdout and stderr go to
+    one log file; the exit code is recorded.
+
+    Give exactly one of:
+      command: shell text, run by bash exactly as written (pipes, &&,
+        quotes and heredocs need no extra escaping).
+      script_path (+ args): a file to run. *.py runs with the kernel's
+        Python, unbuffered; *.sh with bash; anything else is executed
+        directly. Relative paths are resolved against cwd.
+
+    The job inherits the JupyterLab environment (project venv, loaded
+    modules, GPU) plus env, and sees JLAB_MCP_JOB_ID, JLAB_MCP_JOB_DIR and
+    JLAB_MCP_SHARED_DIR. Scripts, cwd and data must be visible from the
+    JupyterLab host: use the project directory or the shared directory,
+    never this machine's /tmp. A path the host cannot see is reported as
+    state="launch_failed" with the reason.
+
+    Returns at once with job_id (wait=0). To be told when it ends without
+    polling, run the returned notify_command in a background shell — it
+    blocks until the job finishes, then prints the state, exit code and log
+    tail — or call wait_for_job. wait=N instead waits up to N seconds here
+    and, if the job finished, returns its exit code and log tail directly:
+    convenient for short scripts.
+
+    Args:
+        command: Shell command line(s).
+        script_path: Script file to run instead of command.
+        args: Arguments for script_path.
+        cwd: Working directory (default: project directory).
+        env: Extra environment variables.
+        name: Optional label shown by list_jobs.
+        wait: Seconds to wait for completion before returning (max 3600).
+
+    Returns:
+        Dict with job_id, state (starting | running | completed | failed |
+        cancelled | lost | launch_failed), exit_code, log_file,
+        notify_command, and log_tail when waited.
+    """
+    server = await asyncio.to_thread(_get_or_start_server)
+    info = _read_status_file()
+    mode = info.get("MODE", "slurm")
+    identity = {
+        "mode": mode,
+        "slurm_job_id": server.job_id if mode == "slurm" else "",
+    }
+    record = await asyncio.to_thread(
+        jobs.create, command, script_path, args, cwd, env, name, identity
+    )
+    record = await asyncio.to_thread(jobs.launch, server.client, record)
+    job_id = record["job_id"]
+    wait = max(0, min(int(wait), 3600))
+    if wait and not record["launch_error"]:
+        return _job_result(await _wait_for_job(job_id, wait, ctx))
+    return _job_result(await asyncio.to_thread(jobs.status, job_id, 0))
+
+
+@mcp.tool(structured_output=True)
+def get_job_status(job_id: str, tail_lines: int = 20) -> dict[str, Any]:
+    """State of a start_job job, with the last lines of its log.
+
+    Reads files only: works without a kernel, and even after the JupyterLab
+    server is gone. state is starting, running, completed (exit 0), failed
+    (nonzero exit_code), cancelled, lost (the process disappeared without an
+    exit code — typically the server hit its walltime) or launch_failed.
+    tail_lines=0 omits the log. Use get_job_output for more of the log and
+    wait_for_job to block until the job ends.
+    """
+    return _job_result(jobs.status(job_id, max(0, tail_lines)))
+
+
+@mcp.tool(structured_output=False)
+def get_job_output(
+    job_id: str, tail_lines: int = 100, offset: int = -1, max_chars: int = 10000,
+) -> list:
+    """Read a job's log (stdout + stderr) while it runs or after it ends.
+
+    Default: the last tail_lines lines. For incremental reading pass
+    offset=<next_offset from the previous call> to get only what was written
+    since; offset=0 reads from the start. max_chars bounds the returned text
+    (0 = up to 1 MB). ANSI color codes are removed and carriage-return
+    progress bars are collapsed to their latest state. Returns a JSON
+    metadata block (state, exit_code, log_size, next_offset, truncated)
+    followed by the log text.
+    """
+    status = jobs.status(job_id, 0)
+    log = jobs.read_log(job_id, tail_lines, offset, max_chars)
+    metadata = {
+        "job_id": status["job_id"],
+        "state": status["state"],
+        "exit_code": status["exit_code"],
+        "log_file": status["log_file"],
+        "log_size": log["log_size"],
+        "next_offset": log["next_offset"],
+        "truncated": log["truncated"],
+    }
+    return [json.dumps(metadata), log["text"] or "(no output)"]
+
+
+@mcp.tool(structured_output=True)
+async def wait_for_job(job_id: str, timeout: int = 600, *, ctx: Context) -> dict[str, Any]:
+    """Block until a job finishes, then return its state, exit code and log tail.
+
+    The completion signal for start_job: one call instead of a polling
+    loop. Sends progress keepalives (with the latest log line) while
+    waiting. Purely a read — a timeout or a cancelled wait never affects
+    the job (timed_out=true means it is still running; call again or use
+    the job's notify_command in a background shell). timeout is capped at
+    86400 seconds.
+    """
+    timeout = max(1, min(int(timeout), 86400))
+    return _job_result(await _wait_for_job(job_id, timeout, ctx))
+
+
+@mcp.tool(structured_output=True)
+async def cancel_job(job_id: str, grace_seconds: int = 10) -> dict[str, Any]:
+    """Stop a running job: SIGTERM to all its processes, SIGKILL after grace_seconds.
+
+    Only this job is affected — kernels, other jobs and the server keep
+    running. A job that already ended is returned unchanged. The log written
+    so far is kept.
+    """
+    status = await asyncio.to_thread(jobs.status, job_id, 0)
+    if status["state"] not in jobs.ACTIVE_STATES:
+        return await asyncio.to_thread(jobs.status, job_id)
+    server = await asyncio.to_thread(_get_or_start_server)
+    return await asyncio.to_thread(jobs.cancel, server.client, job_id, grace_seconds)
+
+
+@mcp.tool(structured_output=True)
+def list_jobs(limit: int = 20, state: str = "") -> dict[str, Any]:
+    """List this project's start_job jobs, newest first.
+
+    state optionally filters (e.g. "running"). Job directories (log, exit
+    code, wrapper script) are kept until deleted by hand from jobs_dir.
+    """
+    return {
+        "jobs_dir": str(config.JOBS_DIR),
+        "jobs": jobs.list_jobs(max(1, limit), state),
+    }
 
 
 # ---------------------------------------------------------------------------

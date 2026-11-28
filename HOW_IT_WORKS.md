@@ -1,14 +1,16 @@
 # How jlab-mcp Works: Step-by-Step
 
-jlab-mcp supports two modes: **SLURM** (HPC clusters) and **local** (laptops/workstations). Mode is auto-detected — if `sbatch` is on PATH, SLURM mode is used; otherwise, local mode. Override with `JLAB_MCP_RUN_MODE=local|slurm`.
+jlab-mcp supports two modes: **SLURM** (HPC clusters) and **local** (laptops/workstations). `jlab-mcp start` auto-detects the mode: SLURM if `sbatch` is on PATH, local otherwise. The `start_server` MCP tool instead asks the user once per project and saves the answer. `JLAB_MCP_RUN_MODE=local|slurm` overrides both.
 
 ## 1. Start JupyterLab (`jlab-mcp start`)
 
-In a separate terminal, run:
+The startup state machine lives in one place, the `jlab-mcp start` command. It can be run by hand in a separate terminal:
 
 ```bash
 jlab-mcp start
 ```
+
+or by the agent: the `start_server` tool spawns the same command as a detached background process (bootstrapping the project's `.venv` first if it has none), and `wait_for_server` polls the status file that the command writes. Either way the steps below are the same.
 
 ### SLURM Mode
 
@@ -20,8 +22,11 @@ On an HPC cluster, this runs on the **login node** and does the following:
 # slurm.py → submit_job()
 port = random.randint(18000, 19000)      # e.g. 18432
 token = secrets.token_hex(24)             # e.g. "a3f8b2c1..."
-connection_file = "~/.jlab-mcp/connections/jupyter-18432.conn"
+# Unique per submission: port plus the first 8 characters of the token
+connection_file = "~/.jlab-mcp/connections/jupyter-18432-a3f8b2c1.conn"
 ```
+
+The project's shared and jobs directories (`.jlab-mcp/shared`, `.jlab-mcp/jobs`) are created at this point, on the login node, so the compute node can confirm that it sees them.
 
 #### 1b. Render the SLURM Script
 
@@ -37,15 +42,22 @@ The template (`jupyter_slurm.sh.template`) is filled in:
 module purge
 module load cuda/12.6
 
-source /shared/fs/my-project/.venv/bin/activate  # cwd's .venv
+# cwd's .venv, put on PATH (kernels and jobs inherit it)
+export VIRTUAL_ENV="/shared/fs/my-project/.venv"
+export PATH="/shared/fs/my-project/.venv/bin:$PATH"
 
 export JUPYTER_TOKEN="a3f8b2c1..."
 
+# Scratch directory both nodes should see; check it from this side
+export JLAB_MCP_SHARED_DIR="/shared/fs/my-project/.jlab-mcp/shared"
+[ -d "$JLAB_MCP_SHARED_DIR" ] && [ -w "$JLAB_MCP_SHARED_DIR" ] && SHARED_DIR_OK=yes || SHARED_DIR_OK=no
+
 # Write connection info immediately
 umask 077
-echo "HOSTNAME=$(hostname)" > ~/.jlab-mcp/connections/jupyter-18432.conn
+echo "HOSTNAME=$(hostname)" > ~/.jlab-mcp/connections/jupyter-18432-a3f8b2c1.conn
 echo "PORT=18432" >> ...
 echo "TOKEN=a3f8b2c1..." >> ...
+echo "SHARED_DIR_OK=$SHARED_DIR_OK" >> ...
 
 jupyter lab --no-browser --ip=0.0.0.0 --port=18432 ...
 # (token comes from the exported JUPYTER_TOKEN env var — never argv,
@@ -60,7 +72,15 @@ This is submitted via `sbatch`.
 SLURM job 24215408 submitted, waiting in queue...
 ```
 
-Polls `squeue` every 3 seconds until the job state is `RUNNING`. If the queue is slow, the wait times out but the job **stays queued** and the status stays `pending` — rerun `jlab-mcp start` to resume waiting (the job is never cancelled just for being queued).
+Polls `squeue` every 3 seconds until the job state is `RUNNING`. If the queue is slow, the wait times out but the job **stays queued** and the status stays `pending` — rerun `jlab-mcp start` to resume waiting (the job is never cancelled just for being queued). `wait_for_server` resumes a lapsed wait by itself.
+
+While the job is pending, `wait_for_server`, `ping`, `jlab-mcp wait`, and `jlab-mcp status` report why it is waiting and when SLURM expects to start it, read from `squeue -o "%T|%r|%S"`:
+
+```
+SLURM job 24215408 PENDING (reason: Priority, estimated start: 2026-11-28T21:03:00)
+```
+
+The estimate appears only after the backfill scheduler has planned the job. Until then the reason is reported without a time.
 
 #### 1d. Wait for Connection File (up to `JLAB_MCP_READY_TIMEOUT`, default 2 min)
 
@@ -88,7 +108,12 @@ JOB_ID=24215408
 HOSTNAME=ravg1011
 PORT=18432
 TOKEN=a3f8b2c1...
+SHARED_DIR=/shared/fs/my-project/.jlab-mcp/shared
+SHARED_DIR_OK=yes
+JOB_END=1796074981
 ```
+
+`SHARED_DIR_OK` is the compute node's answer from the connection file. `JOB_END` is the epoch time at which the job reaches its walltime limit, computed once from `squeue`'s remaining time. With it the MCP server can warn ahead of the limit, and afterwards tell a walltime kill from a crash, without calling `squeue` on every tool call.
 
 Terminal output:
 
@@ -96,6 +121,8 @@ Terminal output:
 SLURM job 24215408 submitted, waiting in queue...
 Job running on ravg1011, JupyterLab starting...
 JupyterLab ready at http://ravg1011:18432
+Walltime: 3:59:21 remaining (limit 4:00:00)
+Shared directory (login + compute node): /shared/fs/my-project/.jlab-mcp/shared
 ```
 
 ### Local Mode
@@ -113,12 +140,15 @@ token = secrets.token_hex(24)
 #### 1b. Spawn JupyterLab Subprocess
 
 ```python
-subprocess.Popen([sys.executable, "-m", "jupyter", "lab",
-    "--ip=127.0.0.1", "--port=18432",
+subprocess.Popen([python, "-m", "jupyter", "lab",   # the project's .venv Python if present
+    "--ip=0.0.0.0", "--port=18432",                 # JLAB_MCP_LOCAL_BIND_IP
     "--no-browser", "--ServerApp.port_retries=0",
-    "--notebook-dir=<project root>"],          # JLAB_MCP_SERVER_ROOT_DIR
-    env={**os.environ, "JUPYTER_TOKEN": token})  # token via env, not argv
+    "--notebook-dir=<project root>"],               # JLAB_MCP_SERVER_ROOT_DIR
+    env={**os.environ, "JUPYTER_TOKEN": token,      # token via env, not argv
+         "JLAB_MCP_SHARED_DIR": "<project>/.jlab-mcp/shared"})
 ```
+
+JupyterLab listens on all interfaces by default; the MCP server, on the same machine, connects over loopback.
 
 Logs are written to `~/.jlab-mcp/logs/jupyter-local-18432.log`.
 
@@ -137,9 +167,11 @@ PID=12345
 HOSTNAME=127.0.0.1
 PORT=18432
 TOKEN=a3f8b2c1...
+SHARED_DIR=/home/me/my-project/.jlab-mcp/shared
+SHARED_DIR_OK=yes
 ```
 
-The process stays in the **foreground** — press Ctrl+C to stop.
+The process stays in the **foreground** — press Ctrl+C to stop. When the agent starts it through `start_server`, the same process runs detached, with its output in `STATUS_DIR/start.log`.
 
 Terminal output:
 
@@ -155,16 +187,26 @@ The MCP server reads this same status file to connect, regardless of mode.
 
 When Claude Code starts, it reads your `.mcp.json` and spawns `jlab-mcp` (no args = MCP server mode). The MCP server communicates with Claude Code over **stdin/stdout pipes** and advertises the tools listed in [README.md](README.md#mcp-tools), plus one status resource.
 
-The MCP server **does not manage SLURM** — it only reads the status file written by `jlab-mcp start` to find the running JupyterLab.
+The MCP server **does not own the startup state machine**. It reads the status file written by `jlab-mcp start` to find the running JupyterLab, and when asked to start a server it spawns that same command (`start_server`) and watches the status file (`wait_for_server`). Its direct SLURM calls are read-only `squeue`/`sinfo` queries: remaining walltime, queue state, whether the job still exists, and the partition survey shown on first use.
+
+On connection the server also sends the client its `instructions`: which tool fits which kind of work, how completion signals work, where shared files go, and how walltime is handled.
 
 ### Diagnostic Tools (no session required)
 
-**`ping`** — Lightweight health check that reads the status file and calls `GET /api/status` on JupyterLab. No kernel needed. Returns connection status, hostname, and active session count.
+**`ping`** — Lightweight health check that reads the status file and calls `GET /api/status` on JupyterLab. No kernel needed. Returns connection status, hostname, the remaining walltime, the shared directory, the kernels with their notebooks, and the active session count.
 
 ```python
-# Reads status file → makes one HTTP GET → returns dict
-{"status": "ok", "hostname": "ravg1011", "url": "http://ravg1011:18432", "healthy": true, "active_sessions": 1}
+# Reads status file → one HTTP GET and one squeue call in parallel → returns dict
+{"status": "ok", "hostname": "ravg1011", "url": "http://ravg1011:18432", "healthy": true,
+ "active_sessions": 1,
+ "walltime": {"job_id": "24215408", "remaining": "3:12:40", "limit": "4:00:00", "remaining_seconds": 11560},
+ "auto_restart": false,
+ "shared_dir": {"path": "/shared/fs/my-project/.jlab-mcp/shared", "env_var": "JLAB_MCP_SHARED_DIR",
+                "visible_on_compute_node": true, "note": "..."},
+ "kernels": [{"id": "...", "state": "idle", "session_id": "ab12cd34", "notebook_path": "..."}]}
 ```
+
+Other statuses: `no_server`, `pending`/`starting` (with `queue` details while pending), `unreachable`, and `job_ended` once the SLURM job has left the queue.
 
 ### Resource Monitoring
 
@@ -219,21 +261,87 @@ Run records and outputs use SQLite commits with `synchronous=FULL` under the pro
 
 After an MCP-process crash, another MCP process can query committed output and reuse recorded live kernels. It marks unfinished runs unknown and does not dispatch their remaining cells. The current cell may continue in JupyterLab. Neither a run ID nor a source snapshot recovers output messages that were never received and committed.
 
-## 5. Shutdown and Cleanup
+## 5. Detached jobs
 
-### 5a. `shutdown_session` — Kills Kernel Only
+`execute_scratch` and notebook cells run inside a kernel, and a kernel that shuts down terminates the processes in its process group. A process backgrounded from `execute_scratch` therefore dies when the call returns. `start_job` exists for work that must not depend on any kernel.
+
+### Launch
+
+The MCP server (login node) first writes a job directory on the shared filesystem:
+
+```
+.jlab-mcp/jobs/job_1a2b3c4d/
+    job.json       request, working directory, hosting server, PID
+    run.sh         generated wrapper
+    command.sh     the command text, verbatim (command jobs only)
+    output.log     stdout + stderr
+    pid            written by the wrapper when it starts
+    exit_code      written by the wrapper when the job ends
+```
+
+It then starts a throwaway kernel and has it run a few lines that spawn the wrapper in a **new session**, and shuts the kernel down again:
+
+```python
+subprocess.Popen(["/bin/bash", "<job_dir>/run.sh"], stdin=subprocess.DEVNULL,
+                 stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+```
+
+The new session is what detaches the job: it is outside the kernel's process group, so the kernel's shutdown does not reach it. The kernel is only the means of getting onto the node. The job's environment is the kernel's (project venv, modules, GPU) minus kernel-only variables (`MPLBACKEND`, forced colors, `JUPYTER_TOKEN`), plus `PYTHONUNBUFFERED=1`, `JLAB_MCP_JOB_ID`, `JLAB_MCP_JOB_DIR`, and the caller's `env`.
+
+Before spawning, the snippet checks from the node's side that the job directory, the working directory, and the script exist. A path that only exists on the login node (such as `/tmp/...`) comes back as `launch_failed` with that path named.
+
+A `command` is written verbatim to `command.sh` and run with bash, so the text needs no escaping beyond the JSON string of the tool call. A `script_path` becomes one quoted command line in the wrapper: `"$JLAB_MCP_PYTHON" -u script.py args...` for `.py` (the kernel's interpreter), `bash script.sh args...` for shell scripts, or the file itself.
+
+### Status without the node
+
+The wrapper records the job's exit code:
+
+```bash
+trap ':' TERM INT HUP          # a handler, not SIG_IGN: children keep default signal handling
+echo "$$" > "$JOB_DIR/pid"
+cd <cwd> || finish 126
+<the job>
+finish $?                      # writes exit_code atomically
+```
+
+`get_job_status`, `get_job_output`, `wait_for_job`, `list_jobs`, and the `jlab-mcp job` commands read these files from the login node. They start no kernel and still work when JupyterLab is gone. A job with a PID and no exit code is `running` as long as its host is alive. For SLURM that is one `squeue` lookup of the hosting job, cached for 20 seconds; in local mode it is a PID check. If the host has ended, the job is `lost`: a walltime kill takes the wrapper down with everything else, so nothing could record an exit code. A failed `squeue` call counts as unknown, not as dead.
+
+### Cancel
+
+`cancel_job` goes back to the node through another throwaway kernel. It finds the job's processes by the `JLAB_MCP_JOB_ID` in their environment (`/proc/<pid>/environ`), which cannot match a recycled PID and also reaches descendants that changed process group. They get SIGTERM, and SIGKILL after the grace period. The wrapper's signal handler lets it outlive the SIGTERM long enough to record the exit code.
+
+### Completion
+
+Nothing in MCP lets a server interrupt the client's conversation, so completion is signalled by something that ends. `wait_for_job` is a tool call that returns when the job does. `notify_command` (`jlab-mcp job wait <job_dir>`) is the same wait as a shell command, meant for a client's background shell, which reports when a command exits. `start_run` returns the equivalent `jlab-mcp run wait <run_id>`, which polls the run store. All of them only read.
+
+## 6. Walltime and server loss
+
+The status file's `JOB_END` makes the remaining walltime a subtraction. Every execution, run, and job tool result passes through a check that adds `walltime_warning` once less than `JLAB_MCP_WALLTIME_WARN_SECONDS` (default one hour) remain. A status file written by an older CLI has no `JOB_END`; then the first check costs one `squeue` call and the answer is cached.
+
+When JupyterLab stops answering, the server asks `squeue` whether the job still exists before reporting anything. A job in a terminal state (`TIMEOUT`, `CANCELLED`, ...) or no longer listed is reported as ended, with the cause: walltime if the state is `TIMEOUT` or the recorded limit has passed, an early end otherwise.
+
+With auto-restart enabled (`start_server(auto_restart=true)`, saved in `STATUS_DIR/auto-restart`), a job that ended at its walltime limit is resubmitted by spawning `jlab-mcp start` with the saved options, the same path `start_server` takes. Two triggers exist:
+
+- A watchdog thread in the MCP server checks once a minute. It resubmits as soon as the limit has passed and the job has left the queue, but only if a tool was used within `JLAB_MCP_AUTO_RESTART_IDLE_SECONDS`.
+- Otherwise the next tool call that needs the server triggers the resubmission and tells the agent to call `wait_for_server`.
+
+A job that ended early is never resubmitted automatically, since repeating a cancelled or crashing configuration could loop.
+
+## 7. Shutdown and Cleanup
+
+### 7a. `shutdown_session` — Kills Kernel Only
 
 ```python
 requests.delete("http://ravg1011:18432/api/kernels/kernel-uuid-1234")
 ```
 
-The **kernel** is stopped, but the **SLURM job stays alive** for other sessions. The notebook is preserved.
+The **kernel** is stopped, but the **SLURM job stays alive** for other sessions. The notebook is preserved. Detached jobs are not affected.
 
-### 5b. User Exits Claude Code
+### 7b. User Exits Claude Code
 
-When Claude Code terminates, it kills the MCP server process. Kernels keep running on the JupyterLab server (the MCP server has no shutdown hook), and the SLURM job is untouched. `start_new_notebook` preserves those kernels. Durable session mappings let `start_notebook` reconnect to them. Unfinished run records become unknown. `jlab-mcp stop` stops the server and its kernels.
+When Claude Code terminates, it kills the MCP server process. Kernels and detached jobs keep running on the JupyterLab server (the MCP server has no shutdown hook), and the SLURM job is untouched. `start_new_notebook` preserves those kernels. Durable session mappings let `start_notebook` reconnect to them. Unfinished run records become unknown. Job status stays readable from the job directories. `jlab-mcp stop` stops the server, its kernels, and its jobs.
 
-### 5c. `jlab-mcp stop` — Stops JupyterLab
+### 7c. `jlab-mcp stop` — Stops JupyterLab
 
 When you're done for the day:
 
@@ -244,19 +352,21 @@ jlab-mcp stop
 - **SLURM mode**: runs `scancel` and removes the status file
 - **Local mode**: sends `SIGTERM` to the subprocess and removes the status file (or just press Ctrl+C in the `jlab-mcp start` terminal)
 
-### 5d. Kernel Death (OOM / Crash)
+### 7d. Kernel Death (OOM / Crash)
 
 If a kernel dies during execution (CUDA OOM, segfault, etc.), JupyterLab auto-restarts the kernel process. A `status: restarting` broadcast or a changed kernel session identity reports `KernelDied`. A closed connection without that evidence remains a connection failure. All in-memory state (variables, models, imports) is lost — start a new session to continue.
 
-### 5e. Server Death (Walltime / Preemption / Crash)
+### 7e. Server Death (Walltime / Preemption / Crash)
 
-If JupyterLab terminates while using Claude Code (SLURM walltime, preemption, or local process crash), the next MCP tool call will fail with:
+If JupyterLab terminates while using Claude Code (SLURM walltime, preemption, or local process crash), the next MCP tool call that needs it fails with a message naming the cause when it can be determined (see [Walltime and server loss](#6-walltime-and-server-loss)):
 
 ```
-JupyterLab not responding. Restart with: jlab-mcp start
+SLURM job 24215408 is no longer in the queue — it reached its walltime limit. JupyterLab,
+all kernel state, and any start_job jobs running on it are gone (saved notebooks, job logs
+and files on disk survive). Call start_server to launch a new server.
 ```
 
-Run `jlab-mcp start` in your other terminal to get a new server.
+The agent calls `start_server` (or you run `jlab-mcp start`) to get a new server; with auto-restart on, the replacement is submitted automatically. Notebooks, run history, and job logs remain. In-memory kernel state does not.
 
 ## Summary Diagram
 
@@ -296,8 +406,15 @@ MCP Server starts
   |   <- stream/display_data <-------------------------------------------+
   |   save cell ----------------------> notebook.ipynb
   |
+  |-- Claude calls start_job
+  |   write job dir ------------------> .jlab-mcp/jobs/job_x/
+  |   temp kernel: spawn run.sh in a new session ----------------------> job runs, kernel exits
+  |                                   output.log, exit_code <------------ job writes
+  |   get_job_status / wait_for_job
+  |   read files <--------------------+
+  |
   |-- User exits Claude Code
-  |   MCP server stops (kernels keep running, SLURM job stays alive)
+  |   MCP server stops (kernels and jobs keep running, SLURM job stays alive)
   v
 
 

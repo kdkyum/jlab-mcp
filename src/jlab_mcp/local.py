@@ -70,6 +70,8 @@ def start_jupyter_local() -> tuple[subprocess.Popen, str, int, str]:
     # Token via env, not argv: /proc/<pid>/cmdline is world-readable on
     # multi-user hosts, /proc/<pid>/environ is owner-only
     env["JUPYTER_TOKEN"] = token
+    # Same variable the SLURM job exports, so code is portable across modes
+    env["JLAB_MCP_SHARED_DIR"] = str(config.SHARED_DIR)
     venv_dir = config.PROJECT_DIR / ".venv"
     if venv_dir.exists():
         env["VIRTUAL_ENV"] = str(venv_dir)

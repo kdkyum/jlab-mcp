@@ -16,6 +16,10 @@ wheels/
 # integration tests generate test_*.ipynb here)
 notebooks/
 
+# Project work area of a jlab-mcp server run from this checkout
+# (shared scratch + detached job logs; also ignores itself)
+.jlab-mcp/
+
 # IDE
 .vscode/
 .idea/

@@ -11,10 +11,14 @@ from jlab_mcp.slurm import (
     SlurmCommandError,
     _advertised_host_expr,
     cancel_job,
+    describe_queue,
+    format_duration,
     get_job_state,
     get_job_walltime,
+    get_queue_info,
     is_job_alive,
     is_job_running,
+    job_ended,
     parse_connection_file,
     parse_sbatch_output,
     parse_slurm_duration,
@@ -105,6 +109,64 @@ class TestJobAliveFailSafe:
     def test_is_job_alive_false_when_gone(self):
         with patch("jlab_mcp.slurm.get_job_state", return_value=""):
             assert is_job_alive("123") is False
+
+    def test_is_job_alive_false_for_terminal_state_still_listed(self):
+        """squeue keeps listing an ended job for a few minutes; resuming a
+        wait on a TIMEOUT job would never finish."""
+        for state in ("TIMEOUT", "CANCELLED by 1234", "FAILED", "COMPLETED"):
+            with patch("jlab_mcp.slurm.get_job_state", return_value=state):
+                assert is_job_alive("123") is False
+
+    def test_job_ended(self):
+        assert job_ended("") and job_ended("TIMEOUT") and job_ended("NODE_FAIL")
+        for state in ("PENDING", "RUNNING", "COMPLETING", "CONFIGURING"):
+            assert not job_ended(state)
+
+
+class TestQueueInfo:
+    def test_pending_with_reason_and_estimate(self):
+        with patch("subprocess.run",
+                   return_value=_completed(0, "PENDING|Priority|2026-11-28T21:03:00\n")):
+            info = get_queue_info("123")
+        assert info == {"state": "PENDING", "reason": "Priority",
+                        "estimated_start": "2026-11-28T21:03:00"}
+        assert describe_queue("123", info) == (
+            "SLURM job 123 PENDING (reason: Priority, "
+            "estimated start: 2026-11-28T21:03:00)"
+        )
+
+    def test_pending_without_estimate(self):
+        with patch("subprocess.run",
+                   return_value=_completed(0, "PENDING|Resources|N/A\n")):
+            info = get_queue_info("123")
+        assert info == {"state": "PENDING", "reason": "Resources"}
+        assert "no start estimate" in describe_queue("123", info)
+
+    def test_running_start_time_is_not_an_estimate(self):
+        with patch("subprocess.run",
+                   return_value=_completed(0, "RUNNING|None|2026-11-28T20:00:00\n")):
+            assert get_queue_info("123") == {"state": "RUNNING"}
+
+    def test_none_when_gone_or_failed(self):
+        with patch("subprocess.run", return_value=_completed(0, "")):
+            assert get_queue_info("123") is None
+        with patch("subprocess.run", return_value=_completed(1, "", "down")):
+            assert get_queue_info("123") is None
+        with patch("subprocess.run", side_effect=OSError("no squeue")):
+            assert get_queue_info("123") is None
+        assert "unavailable" in describe_queue("123", None)
+
+
+class TestFormatDuration:
+    def test_round_trips_through_parse(self):
+        for seconds in (0, 59, 3600, 3 * 3600 + 5, 86400 + 61, 2 * 86400):
+            assert parse_slurm_duration(format_duration(seconds)) == seconds
+
+    def test_shapes(self):
+        assert format_duration(125) == "2:05"
+        assert format_duration(3725) == "1:02:05"
+        assert format_duration(90000) == "1-01:00:00"
+        assert format_duration(-5) == "0:00"
 
 
 class TestCancelJob:
@@ -249,3 +311,9 @@ class TestRenderSlurmScript:
         assert "--ip=10.0.0.5" in script
         assert "HOSTNAME=10.0.0.5" in script
         assert "$(hostname)" not in script
+
+    def test_exports_and_verifies_shared_dir(self):
+        with patch("jlab_mcp.config.SHARED_DIR", Path("/shared/proj/.jlab-mcp/shared")):
+            script = self._render("0.0.0.0")
+        assert 'export JLAB_MCP_SHARED_DIR="/shared/proj/.jlab-mcp/shared"' in script
+        assert 'echo "SHARED_DIR_OK=$SHARED_DIR_OK" >> "$CONNECTION_FILE"' in script

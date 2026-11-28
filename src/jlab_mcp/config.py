@@ -75,6 +75,18 @@ READY_TIMEOUT = _get_int("JLAB_MCP_READY_TIMEOUT", 120)
 # warning that the server (and all kernel state) will die soon.
 WALLTIME_WARN_SECONDS = _get_int("JLAB_MCP_WALLTIME_WARN_SECONDS", 3600)
 
+# Auto-restart default (the per-project choice saved by start_server wins).
+# When on, a SLURM server job that ends at its walltime limit is resubmitted
+# with the saved options — see autostart.maybe_auto_restart.
+AUTO_RESTART = _get_str("JLAB_MCP_AUTO_RESTART", "").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+
+# The walltime watchdog resubmits right at expiry only if an MCP tool was
+# used within this many seconds; otherwise the restart waits for the next
+# tool call (an idle session must not burn allocations indefinitely).
+AUTO_RESTART_IDLE_SECONDS = _get_int("JLAB_MCP_AUTO_RESTART_IDLE_SECONDS", 7200)
+
 # Modules to load in SLURM job (space-separated, e.g. "cuda/12.6 anaconda3")
 # Set to empty string to skip module loading
 SLURM_MODULES = _get_str("JLAB_MCP_SLURM_MODULES", "")
@@ -96,6 +108,35 @@ STATUS_DIR = _get_path(
     private=True,
 )
 STATUS_FILE = STATUS_DIR / "server-status"
+
+# Project-local working area. The project directory is by construction
+# visible from both the MCP server's host (login node) and the JupyterLab
+# host (compute node) — its .venv is what the compute node activates — unlike
+# /tmp, which is node-local. Not created on import: see ensure_work_dirs().
+_WORK_DIR = PROJECT_DIR / ".jlab-mcp"
+
+
+def _lazy_path(env_key: str, default: Path) -> Path:
+    value = os.environ.get(env_key)
+    return Path(value).expanduser().resolve() if value else default
+
+
+# Scratch space for scripts/results that both nodes must see. Exported to
+# JupyterLab (and so to kernels and jobs) as $JLAB_MCP_SHARED_DIR.
+SHARED_DIR = _lazy_path("JLAB_MCP_SHARED_DIR", _WORK_DIR / "shared")
+
+# One directory per start_job job: wrapper script, log, exit code.
+JOBS_DIR = _lazy_path("JLAB_MCP_JOBS_DIR", _WORK_DIR / "jobs")
+
+
+def ensure_work_dirs() -> None:
+    """Create SHARED_DIR and JOBS_DIR. The default parent (.jlab-mcp/ in the
+    project) gets a catch-all .gitignore so it never shows up in git."""
+    for path in (SHARED_DIR, JOBS_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+    ignore = _WORK_DIR / ".gitignore"
+    if _WORK_DIR.is_dir() and not ignore.exists():
+        ignore.write_text("*\n")
 
 
 def _detect_run_mode() -> str:
