@@ -110,6 +110,20 @@ printf '%s\\n' "a b" 'c"d'"""
             "it's \"quoted\" $HOME `not run`", "a b", 'c"d',
         ]
 
+    def test_duration_of_an_instant_job_is_never_negative(self, project):
+        """The job can finish before the launch call returns; its duration
+        must come from the wrapper's own timestamps."""
+        job_id = start(command="true")
+        result = finish(job_id)
+        record_path = config.JOBS_DIR / job_id
+        record = jobs._read_record(record_path)
+        record["started_time"] = time.time() + 30  # launch bookkeeping ran late
+        jobs._write_record(record_path, record)
+        again = jobs.status(job_id)
+        assert again["elapsed_seconds"] == result["elapsed_seconds"]
+        assert 0 <= again["elapsed_seconds"] < 5
+        assert again["started_at"] <= again["finished_at"]
+
     def test_failure_reports_exit_code(self, project):
         result = finish(start(command="echo before; exit 7"))
         assert (result["state"], result["exit_code"]) == ("failed", 7)
@@ -145,16 +159,35 @@ printf '%s\\n' "a b" 'c"d'"""
         assert jobs.status(job_id)["state"] == "running"
         assert finish(job_id)["log_tail"] == "survived"
 
-    def test_missing_script_is_reported_not_raised(self, project):
-        record = jobs.launch(NodeClient(), jobs.create(script_path="/nonexistent/x.py"))
-        assert "Not visible from" in record["launch_error"]
-        result = jobs.status(record["job_id"])
-        assert result["state"] == "launch_failed"
-        assert str(config.SHARED_DIR) in result["message"]
+    def test_wrong_script_path_is_reported_not_raised(self, project):
+        (project / "work").mkdir()
+        record = jobs.launch(
+            NodeClient(), jobs.create(script_path="scripts/x.py", cwd="work")
+        )
+        # Missing everywhere: a wrong path, and the usual cause is named
+        assert f"Script not found: {project}/work/scripts/x.py" in record["launch_error"]
+        assert f"resolved against cwd ({project}/work)" in record["launch_error"]
+        assert jobs.status(record["job_id"])["state"] == "launch_failed"
 
-    def test_missing_cwd_is_reported(self, project):
+    def test_wrong_cwd_is_reported(self, project):
         record = jobs.launch(NodeClient(), jobs.create(command="true", cwd="nope"))
-        assert "cwd=" in record["launch_error"]
+        assert f"Working directory not found: {project}/nope" in record["launch_error"]
+
+    def test_node_local_script_is_a_visibility_problem(self, project):
+        """The script exists on this machine and the node cannot see it."""
+        script = project / "only_here.py"
+        script.write_text("print(1)\n")
+
+        class OtherNode(NodeClient):
+            def execute_code(self, kernel_id, code, timeout=None):
+                result = {"hostname": "node9", "error": "not_visible",
+                          "missing": {"script": str(script)}}
+                return [{"type": "text",
+                         "content": "JLAB_MCP_RESULT " + jobs.json.dumps(result)}]
+
+        record = jobs.launch(OtherNode(), jobs.create(script_path=str(script)))
+        assert "Not visible from node9" in record["launch_error"]
+        assert str(config.SHARED_DIR) in jobs.status(record["job_id"])["message"]
 
     def test_kernel_failure_is_a_launch_failure(self, project):
         class Broken(NodeClient):

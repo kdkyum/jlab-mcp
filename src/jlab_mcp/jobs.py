@@ -341,14 +341,29 @@ def launch(client, record: dict) -> dict:
 
     record["hostname"] = out.get("hostname")
     if out.get("error") == "not_visible":
-        where = out.get("hostname") or "the JupyterLab host"
-        paths = ", ".join(f"{k}={v}" for k, v in out["missing"].items())
-        record["launch_error"] = (
-            f"Not visible from {where}: {paths}. Node-local paths such as "
-            "/tmp exist only on the machine that created them — put scripts "
-            f"and data under the shared directory ({config.SHARED_DIR}) or "
-            "the project directory."
-        )
+        missing = out["missing"]
+        # A path that is missing here too is simply wrong; only one that
+        # exists on this machine is a visibility problem.
+        if "script" in missing and not os.path.exists(missing["script"]):
+            record["launch_error"] = (
+                f"Script not found: {missing['script']}. A relative "
+                f"script_path is resolved against cwd ({record['cwd']})."
+            )
+        elif "cwd" in missing and not os.path.exists(missing["cwd"]):
+            record["launch_error"] = (
+                f"Working directory not found: {missing['cwd']}. A relative "
+                f"cwd is resolved against the project directory "
+                f"({config.PROJECT_DIR})."
+            )
+        else:
+            where = out.get("hostname") or "the JupyterLab host"
+            paths = ", ".join(f"{k}={v}" for k, v in missing.items())
+            record["launch_error"] = (
+                f"Not visible from {where}: {paths}. Node-local paths such "
+                "as /tmp exist only on the machine that created them — put "
+                "scripts and data under the shared directory "
+                f"({config.SHARED_DIR}) or the project directory."
+            )
     elif out.get("error"):
         record["launch_error"] = out.get("detail") or out["error"]
     else:
@@ -485,7 +500,11 @@ def status(job: str, tail_lines: int = 20) -> dict:
     path = job_dir(job)
     record = _read_record(path)
     state, exit_code, message = _derive_state(path, record)
-    started = record.get("started_time") or _mtime(path / "pid")
+    # Start and finish both come from file timestamps the wrapper produced
+    # (pid, exit_code), i.e. one clock. The launch time recorded here is
+    # taken after the kernel round trip, by which point a short job may
+    # already have finished: mixing the two gave negative durations.
+    started = _mtime(path / "pid") or record.get("started_time")
     finished = None
     if state not in ACTIVE_STATES:
         finished = _mtime(path / "exit_code") or _mtime(path / "cancelled")
@@ -501,7 +520,7 @@ def status(job: str, tail_lines: int = 20) -> dict:
         "created_at": _iso(record["created_time"]),
         "started_at": _iso(started),
         "finished_at": _iso(finished),
-        "elapsed_seconds": round((finished or time.time()) - started, 1)
+        "elapsed_seconds": max(0.0, round((finished or time.time()) - started, 1))
         if started and (finished or state in ACTIVE_STATES)
         else None,
         "log_file": str(path / "output.log"),

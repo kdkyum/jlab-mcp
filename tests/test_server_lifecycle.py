@@ -269,3 +269,53 @@ class TestToolSurface:
         for name in ("execute_scratch", "start_job", "notify_command",
                      "JLAB_MCP_SHARED_DIR", "auto_restart"):
             assert name in text
+
+
+class TestErrorsReachTheClient:
+    """mcp SDK >= 2.1 forwards only a ToolError's message; anything else
+    becomes a bare "Error executing tool <name>". Every tool's failure text
+    is an instruction to the agent, so it must survive the transport."""
+
+    def call(self, name, arguments):
+        async def scenario():
+            try:
+                result = await server.mcp.call_tool(name, arguments)
+            except Exception as exc:  # the handler turns this into is_error text
+                return str(exc)
+            return " ".join(getattr(block, "text", "") for block in result.content)
+
+        return asyncio.run(scenario())
+
+    def test_no_server_says_what_to_do(self, status):
+        text = self.call("execute_scratch", {"code": "1"})
+        assert "No JupyterLab server running" in text and "start_server" in text
+
+    def test_sync_tool_message_survives(self, status):
+        assert "Unknown job: job_deadbeef" in self.call(
+            "get_job_status", {"job_id": "job_deadbeef"}
+        )
+
+    def test_file_errors_keep_their_path(self, status):
+        text = self.call("open_notebook", {"notebook_path": "missing.ipynb"})
+        assert "Notebook not found: missing.ipynb" in text
+
+    def test_walltime_explanation_survives(self, status, monkeypatch):
+        status(job_id="9", hostname="node1", port="18500", token="tok",
+               job_end=int(time.time() - 30))
+        job_state(monkeypatch, "")
+        client = MagicMock()
+        client.health_check.return_value = False
+        monkeypatch.setattr(server, "JupyterLabClient", lambda *a: client)
+        monkeypatch.setattr(server, "_server", None)
+        text = self.call("check_resources", {})
+        assert "reached its walltime limit" in text
+
+    def test_unexpected_errors_name_their_type(self, status, monkeypatch):
+        monkeypatch.setattr(server.jobs, "list_jobs",
+                            lambda *a: (_ for _ in ()).throw(KeyError("created_time")))
+        text = self.call("list_jobs", {})
+        assert "KeyError" in text and "created_time" in text
+
+    def test_module_level_tools_still_raise_plain_exceptions(self, status):
+        with pytest.raises(ValueError, match="Unknown job"):
+            server.get_job_status("job_deadbeef")

@@ -202,11 +202,12 @@ def test_job_runs_a_script_file_with_the_kernel_python(tmp_path):
     assert any(job["job_id"] == result["job_id"] for job in server.list_jobs()["jobs"])
 
 
-def test_job_with_invisible_script_fails_to_launch_with_a_reason():
+def test_job_with_wrong_script_path_fails_to_launch_with_a_reason():
     result = asyncio.run(
         server.start_job(script_path="/nonexistent/analysis.py", ctx=Context())
     )
-    assert result["state"] == "launch_failed" and "Not visible from" in result["message"]
+    assert result["state"] == "launch_failed"
+    assert "Script not found: /nonexistent/analysis.py" in result["message"]
 
 
 def test_cancel_job_stops_only_that_job(session):

@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import functools
+import inspect
 import json
 import logging
 import re
@@ -13,7 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mcp import MCPError
 from mcp.server.mcpserver import Context, Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from jlab_mcp import autostart, config, jobs, slurm
 from jlab_mcp.image_utils import resize_image_if_needed
@@ -55,6 +59,53 @@ start_server(auto_restart=true) resubmits a server that ran into the limit.
 """
 
 mcp = MCPServer("jlab-mcp", instructions=_INSTRUCTIONS)
+
+# Failures a tool raises on purpose: the message alone is the explanation.
+_EXPECTED_ERRORS = (ValueError, RuntimeError, IndexError, OSError)
+
+
+def _tool(**options):
+    """Register an MCP tool whose failures reach the client with their text.
+
+    The SDK (>= 2.1) forwards only the message of a ToolError; any other
+    exception arrives as a bare "Error executing tool <name>". This server's
+    errors are instructions to the agent ("No JupyterLab server running.
+    Call start_server...", "SLURM job ... reached its walltime limit"), so
+    every failure is re-raised as a ToolError carrying its message.
+
+    Returns the original function: module-level names stay plain callables
+    that raise their own exception types (tests call them directly).
+    """
+    def register(fn):
+        def explain(exc: Exception) -> ToolError:
+            text = str(exc)
+            if not text or not isinstance(exc, _EXPECTED_ERRORS):
+                text = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+            return ToolError(text)
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def wrapper(*args, **kwargs):
+                try:
+                    return await fn(*args, **kwargs)
+                except (ToolError, MCPError):
+                    raise
+                except Exception as exc:
+                    raise explain(exc) from exc
+        else:
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except (ToolError, MCPError):
+                    raise
+                except Exception as exc:
+                    raise explain(exc) from exc
+
+        mcp.tool(**options)(wrapper)
+        return fn
+
+    return register
 
 _STATUS_FILE = config.STATUS_FILE
 
@@ -637,7 +688,7 @@ def start_walltime_watchdog(interval: float = 60) -> threading.Thread:
 # MCP Tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@_tool()
 def start_server(
     mode: str = "",
     time_limit: str = "",
@@ -804,7 +855,7 @@ def start_server(
     }
 
 
-@mcp.tool()
+@_tool()
 async def wait_for_server(timeout: int = 600, *, ctx: Context) -> dict:
     """Wait until the JupyterLab server is ready, with progress keepalives.
 
@@ -856,7 +907,7 @@ def _notebook_response(session: Session, server: JupyterServer, reused: bool,
     return result
 
 
-@mcp.tool()
+@_tool()
 def create_notebook(experiment_name: str, notebook_path: str = "") -> dict:
     """Create an empty notebook without connecting to JupyterLab or starting a kernel.
 
@@ -868,7 +919,7 @@ def create_notebook(experiment_name: str, notebook_path: str = "") -> dict:
     return {"notebook_path": str(path), "cell_count": 0, "kernel_created": False}
 
 
-@mcp.tool()
+@_tool()
 def open_notebook(notebook_path: str, include_cells: str = "none") -> dict:
     """Open a document for editing without a kernel. Use its path in editing tools.
 
@@ -885,7 +936,7 @@ def open_notebook(notebook_path: str, include_cells: str = "none") -> dict:
     return result
 
 
-@mcp.tool()
+@_tool()
 def start_new_notebook(experiment_name: str, notebook_path: str = "") -> dict:
     """Create a notebook and start its kernel, preserving every existing kernel.
 
@@ -897,7 +948,7 @@ def start_new_notebook(experiment_name: str, notebook_path: str = "") -> dict:
         return start_notebook(document["notebook_path"])
 
 
-@mcp.tool()
+@_tool()
 def start_notebook(notebook_path: str, include_cells: str = "none") -> dict:
     """Attach to an existing notebook, reporting kernel_reused or kernel_created.
 
@@ -942,7 +993,7 @@ def start_notebook(notebook_path: str, include_cells: str = "none") -> dict:
                                   server.client._kernel_exec_state(kernel_id) or "gone")
 
 
-@mcp.tool()
+@_tool()
 def get_cell(
     session_id: str = "", cell_index: int | None = None, cell_id: str = "",
     notebook_path: str = "", include_source: bool = True, include_history: bool = False,
@@ -961,7 +1012,7 @@ def get_cell(
     return {"notebook_path": str(path), **result}
 
 
-@mcp.tool()
+@_tool()
 def list_cells(session_id: str = "", notebook_path: str = "") -> dict:
     """List all cells with stable cell_id, index, source_hash, and output counts.
 
@@ -971,7 +1022,7 @@ def list_cells(session_id: str = "", notebook_path: str = "") -> dict:
     return {"notebook_path": str(path), "cells": manager.list_cells(path)}
 
 
-@mcp.tool()
+@_tool()
 def add_code_cell(session_id: str = "", code: str = "", cell_index: int = -1,
                   notebook_path: str = "") -> dict:
     """Insert source without executing or starting a kernel. -1 appends.
@@ -985,7 +1036,7 @@ def add_code_cell(session_id: str = "", code: str = "", cell_index: int = -1,
                 **manager.get_cell(path, index)}
 
 
-@mcp.tool()
+@_tool()
 def edit_cell(
     session_id: str = "", cell_index: int | None = None, code: str | None = None,
     cell_id: str = "", notebook_path: str = "", expected_source_hash: str = "",
@@ -1010,7 +1061,7 @@ def edit_cell(
     return f"Cell {index} updated (not executed)"
 
 
-@mcp.tool()
+@_tool()
 def batch_edit(notebook_path: str, operations: list[dict]) -> dict:
     """Apply validated document edits in one save, without a kernel.
 
@@ -1029,7 +1080,7 @@ def batch_edit(notebook_path: str, operations: list[dict]) -> dict:
     return {"status": "updated", "notebook_path": str(path), "operations": results}
 
 
-@mcp.tool()
+@_tool()
 def add_markdown(session_id: str = "", markdown: str = "", cell_index: int = -1,
                  notebook_path: str = "") -> str:
     """Insert Markdown without a kernel. Provide session_id or notebook_path."""
@@ -1038,7 +1089,7 @@ def add_markdown(session_id: str = "", markdown: str = "", cell_index: int = -1,
     return f"Added markdown cell at index {index}"
 
 
-@mcp.tool()
+@_tool()
 def edit_markdown(session_id: str = "", cell_index: int | None = None, markdown: str | None = None,
                   cell_id: str = "", notebook_path: str = "", expected_source_hash: str = "") -> str | dict:
     """Edit Markdown by ID or index, optionally checking the source revision.
@@ -1056,7 +1107,7 @@ def edit_markdown(session_id: str = "", cell_index: int | None = None, markdown:
     return f"Markdown cell {index} updated"
 
 
-@mcp.tool()
+@_tool()
 def delete_cell(session_id: str = "", cell_index: int | None = None, cell_id: str = "",
                 notebook_path: str = "", expected_source_hash: str = "") -> str | dict:
     """Delete a cell by ID or index, optionally checking its source hash.
@@ -1095,7 +1146,7 @@ def _select_run_cells(session, start_index, end_index, cell_ids):
     return [cell for cell in selected if cell["cell_type"] == "code"]
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 def start_run(
     session_id: str, start_index: int = 0, end_index: int = -1,
     stop_on_error: bool = True, timeout: int = 0,
@@ -1150,7 +1201,7 @@ def _run_notify_command(run_id: str) -> str:
     )
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 async def wait_for_run(run_id: str, timeout: int = 600, *, ctx: Context) -> dict[str, Any]:
     """Block until a background run finishes, then return its status.
 
@@ -1178,7 +1229,7 @@ async def wait_for_run(run_id: str, timeout: int = 600, *, ctx: Context) -> dict
         await asyncio.sleep(0.5)
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 def get_run_status(run_id: str, include_cells: bool = False) -> dict[str, Any]:
     """Read durable progress without waiting for, executing, or cancelling code.
 
@@ -1191,7 +1242,7 @@ def get_run_status(run_id: str, include_cells: bool = False) -> dict[str, Any]:
     return _with_walltime(_run_manager().status(run_id, include_cells))
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 def cancel_run(run_id: str) -> dict[str, Any]:
     """Explicitly request interruption of this run. Does not shut down the kernel.
 
@@ -1212,7 +1263,7 @@ def cancel_run(run_id: str) -> dict[str, Any]:
     return status
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 def get_run_output(
     run_id: str, cell_id: str = "", include_images: bool = False, max_chars: int = 10000,
     output_index: int | None = None, start_output: int = 0, end_output: int = -1,
@@ -1252,7 +1303,7 @@ def get_run_output(
                           image_resolution=image_resolution, max_image_dimension=max_image_dimension)
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 def get_cell_output(
     session_id: str = "", cell_index: int | None = None, include_images: bool = False,
     max_chars: int = 10000, cell_id: str = "", notebook_path: str = "",
@@ -1300,7 +1351,7 @@ async def _wait_for_run(run_id: str, ctx: Context) -> dict:
         raise
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 async def execute_code(
     session_id: str, code: str, cell_index: int = -1, timeout: int = 0, *, ctx: Context,
 ) -> list:
@@ -1331,7 +1382,7 @@ async def execute_code(
     )
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 async def run_cell(
     session_id: str, cell_index: int | None = None, timeout: int = 0, *, ctx: Context,
     cell_id: str = "",
@@ -1354,7 +1405,7 @@ async def run_cell(
     )
 
 
-@mcp.tool()
+@_tool()
 async def run_cells(
     session_id: str, start_index: int = 0, end_index: int = -1,
     stop_on_error: bool = True, timeout: int = 0, *, ctx: Context,
@@ -1383,7 +1434,7 @@ async def run_cells(
     return _with_walltime({**result, "summary": summary, "cells": entries})
 
 
-@mcp.tool()
+@_tool()
 def shutdown_session(session_id: str) -> str:
     """Shutdown session: stop kernel. The SLURM job stays alive for other sessions.
 
@@ -1411,7 +1462,7 @@ def shutdown_session(session_id: str) -> str:
     )
 
 
-@mcp.tool()
+@_tool()
 def interrupt_kernel(session_id: str) -> str:
     """Interrupt the running kernel to stop execution.
 
@@ -1429,7 +1480,7 @@ def interrupt_kernel(session_id: str) -> str:
     return f"Kernel interrupted for session {session_id}"
 
 
-@mcp.tool()
+@_tool()
 async def ping() -> dict:
     """Check if JupyterLab is reachable and responding.
 
@@ -1540,7 +1591,7 @@ async def ping() -> dict:
     return result
 
 
-@mcp.tool()
+@_tool()
 async def check_resources() -> dict:
     """Check compute resource usage: CPU, memory, and GPU.
 
@@ -1638,7 +1689,7 @@ print(json.dumps(result))
     return {"error": "no output from resource check"}
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 async def execute_scratch(code: str, ctx: Context) -> list:
     """Execute code on a temporary kernel for diagnostics (GPU status, etc.).
 
@@ -1710,7 +1761,7 @@ def _job_result(status: dict) -> dict:
     return _with_walltime(status)
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 async def start_job(
     command: str = "",
     script_path: str = "",
@@ -1784,7 +1835,7 @@ async def start_job(
     return _job_result(await asyncio.to_thread(jobs.status, job_id, 0))
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 def get_job_status(job_id: str, tail_lines: int = 20) -> dict[str, Any]:
     """State of a start_job job, with the last lines of its log.
 
@@ -1798,7 +1849,7 @@ def get_job_status(job_id: str, tail_lines: int = 20) -> dict[str, Any]:
     return _job_result(jobs.status(job_id, max(0, tail_lines)))
 
 
-@mcp.tool(structured_output=False)
+@_tool(structured_output=False)
 def get_job_output(
     job_id: str, tail_lines: int = 100, offset: int = -1, max_chars: int = 10000,
 ) -> list:
@@ -1826,7 +1877,7 @@ def get_job_output(
     return [json.dumps(metadata), log["text"] or "(no output)"]
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 async def wait_for_job(job_id: str, timeout: int = 600, *, ctx: Context) -> dict[str, Any]:
     """Block until a job finishes, then return its state, exit code and log tail.
 
@@ -1841,7 +1892,7 @@ async def wait_for_job(job_id: str, timeout: int = 600, *, ctx: Context) -> dict
     return _job_result(await _wait_for_job(job_id, timeout, ctx))
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 async def cancel_job(job_id: str, grace_seconds: int = 10) -> dict[str, Any]:
     """Stop a running job: SIGTERM to all its processes, SIGKILL after grace_seconds.
 
@@ -1856,7 +1907,7 @@ async def cancel_job(job_id: str, grace_seconds: int = 10) -> dict[str, Any]:
     return await asyncio.to_thread(jobs.cancel, server.client, job_id, grace_seconds)
 
 
-@mcp.tool(structured_output=True)
+@_tool(structured_output=True)
 def list_jobs(limit: int = 20, state: str = "") -> dict[str, Any]:
     """List this project's start_job jobs, newest first.
 
